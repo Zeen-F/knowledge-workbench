@@ -48,6 +48,14 @@ npm.cmd run test:packaged-paperdesk -- --paperdesk-exe <已安装的纸间EXE> -
 
 `test:panel` 使用系统临时合成库、真实 MCP stdio 和浏览器中的宿主协议测试页面，覆盖编辑重开、原图、公式、主题、用户发送、审核接受和冲突保护。默认用 Playwright Chromium，Windows 可设 `$env:KWB_TEST_BROWSER='msedge'`。它不等同于 Codex 桌面菜单实际点击验收。`test:codex-host` 另核对真实 app-server 获取到的原生资源和菜单元数据。实现依据：[官方 UI 文档](https://developers.openai.com/plugins/build/chatgpt-ui)、[工具可见性与资源元数据](https://developers.openai.com/plugins/reference)；Codex 菜单 `openai/ui.entrypoints` 沿用本机纸间已经使用的扩展字段。
 
+## 笔记互动演示
+
+把 Markdown 和配套的 `*.interactive.html` 一起放入当前知识库的同一目录，在工作台点「刷新知识库」，打开笔记并点击正文的演示链接。例如 `[打开互动演示](./cascode.interactive.html)`。文件名含空格时可用 `%20`。正文应单独说明静态结论。
+
+桌面端按已保存的 Markdown 链接读取 UTF-8 附件，上限 2 MiB。演示在独立的临时会话中运行，可使用内联 HTML、CSS、JavaScript 和 SVG。知识库和桌面桥接对演示页隔离，链接只能读取笔记同目录的普通文件。网页和 Codex 面板可以阅读静态正文，点演示链接会提示到桌面端打开。移动文件时请让笔记和附件保持同目录。
+
+`npm run build` 后运行 `npm run test:interactive-notes`，可在临时合成库验证文件导入、点击打开、交互与隔离。
+
 ## 验收边界
 
 自动测试使用合成资料，故障测试会主动注入读写错误。实际模型效果需要用户配置的服务与模型。中文字符输入测试不替代真实输入法候选、组合输入和长时间写作检查。截图按每个显示器单独框选；可从任意显示器启动，单次选区不跨越两个屏幕。

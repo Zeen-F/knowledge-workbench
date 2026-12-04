@@ -355,6 +355,7 @@ export interface DesktopBridge {
     details?: unknown;
   }>;
   openExternal(url: string): Promise<void>;
+  openInteractive?(path: string, target: string): Promise<void>;
   onFlush(callback: () => Promise<void>): () => void;
   onCapture(callback: () => void): () => void;
   onCollectionRequested?(callback: () => void): () => void;

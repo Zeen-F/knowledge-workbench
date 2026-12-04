@@ -13,6 +13,7 @@ import {
   type DecorationSet,
 } from "@codemirror/view";
 import { localLinkTarget } from "../shared/note-links";
+import { interactiveAttachmentName } from "../shared/interactive-attachments";
 import { noteOutline } from "../shared/note-outline";
 import { renderMarkdown, renderMath } from "./markdown";
 import { noteColorStyle } from "../shared/note-colors";
@@ -398,6 +399,7 @@ export function previewField(
               .replace(/^<|>$/g, "");
             if (
               !/^child-note:[a-z0-9][a-z0-9-]{0,39}$/.test(target) &&
+              !interactiveAttachmentName(target) &&
               (!/\.md(?:#.*)?$/i.test(target) ||
                 !localLinkTarget(target, file, "markdown"))
             )

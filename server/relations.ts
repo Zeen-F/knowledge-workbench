@@ -1,6 +1,7 @@
 import path from "node:path";
 import type { Vault } from "./vault.ts";
 import { createNoteResolver, localLinkTarget } from "../shared/note-links.ts";
+import { interactiveAttachmentName } from "../shared/interactive-attachments.ts";
 
 export function relatedNotes(vault: Vault, from: string) {
   const notes = vault.list().filter((n) => !n.missing);
@@ -11,6 +12,19 @@ export function relatedNotes(vault: Vault, from: string) {
   const assets = vault.db.prepare("SELECT * FROM assets").all() as any[];
   const sources = vault.db.prepare("SELECT ref FROM sources").all() as any[];
   for (const row of rows) {
+    const demoName =
+      row.kind === "markdown" && interactiveAttachmentName(row.to_ref);
+    if (demoName) {
+      if (row.from_path === from)
+        outgoing.set("interactive:" + demoName, {
+          from_path: from,
+          to_ref: row.to_ref,
+          kinds: [row.kind],
+          kind: "interactive",
+          label: "互动演示 · " + demoName,
+        });
+      continue;
+    }
     const resolved = resolve(
       row.to_ref,
       row.from_path,
