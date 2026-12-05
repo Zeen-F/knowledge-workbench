@@ -1,5 +1,4 @@
 import { createCollectionSession } from './collection-session.mjs';
-import { readAppearance } from './appearance.mjs';
 import {
   app,
   BrowserWindow,
@@ -31,36 +30,15 @@ import {
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const credentials = createCredentials(safeStorage);
-const dailyShanlan =
-  process.argv.includes("--shanlan-daily") ||
-  app.getVersion().includes("shanlan-daily");
-const desktopPreview =
-  !dailyShanlan &&
-  (process.argv.includes("--shanlan-preview") ||
-    app.getVersion().includes("shanlan"));
-
-const previewProfile =
-  desktopPreview &&
-  process.argv
-    .find((arg) => arg.startsWith("--preview-profile="))
-    ?.slice("--preview-profile=".length);
 const profileDir = path.resolve(
-  previewProfile ||
-    process.env.KWB_PROFILE ||
-    path.join(
-      os.homedir(),
-      desktopPreview
-        ? ".knowledge-workbench-shanlan-v2"
-        : ".knowledge-workbench",
-    ),
+  process.env.KWB_PROFILE || path.join(os.homedir(), ".knowledge-workbench"),
 );
 fs.mkdirSync(profileDir, { recursive: true });
 app.setPath("userData", profileDir);
-const appName = process.platform === "darwin" ? "知识工作台" : "Knowledge Workbench";
-app.setName(desktopPreview ? `${appName} Shanlan V2` : appName);
-const shanlanAppearance = dailyShanlan || desktopPreview || readAppearance(profileDir);
-const rendererUrl = (baseUrl) =>
-  shanlanAppearance ? `${baseUrl}/?visual=shanlan` : baseUrl;
+const appName =
+  process.platform === "darwin" ? "知识工作台" : "Knowledge Workbench";
+app.setName(appName);
+const rendererUrl = (baseUrl) => baseUrl;
 let window,
   worker,
   service,
@@ -80,7 +58,7 @@ const writeJson = (file, data) => {
 const shortcutsFile = path.join(profileDir, "shortcuts.json");
 const captureShortcuts = createCaptureShortcuts({
   shortcuts: globalShortcut,
-  enabled: !desktopPreview,
+  enabled: true,
   read: () => {
     try { return JSON.parse(fs.readFileSync(shortcutsFile, "utf8")); }
     catch (error) { if (error.code === "ENOENT") return {}; throw error; }
@@ -552,7 +530,7 @@ else {
           : null,
       );
       await start(
-        (desktopPreview ? undefined : process.env.KWB_VAULT) ||
+        process.env.KWB_VAULT ||
           readPreferences().vaultDir,
       );
       window = new BrowserWindow({
@@ -561,12 +539,8 @@ else {
         minWidth: 960,
         minHeight: 640,
         show: false,
-        backgroundColor: "#fbfaf6",
-        title: desktopPreview
-          ? "知识工作台 · 山岚 V2 预览"
-          : dailyShanlan
-            ? "知识工作台 · 山岚 V2"
-            : "Knowledge Workbench · 知识工作台",
+        backgroundColor: "#fbfbf9",
+        title: "Knowledge Workbench · 知识工作台",
         webPreferences: {
           preload: path.join(root, "desktop/preload.cjs"),
           contextIsolation: true,
@@ -575,8 +549,6 @@ else {
           spellcheck: false,
         },
       });
-      if (shanlanAppearance)
-        window.on("page-title-updated", (event) => event.preventDefault());
       window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
       window.webContents.on("will-navigate", (event, url) => {
         if (!service || new URL(url).origin !== service.baseUrl)

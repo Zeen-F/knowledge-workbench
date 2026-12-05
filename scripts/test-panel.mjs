@@ -253,7 +253,7 @@ try {
   await expect(
     frame.getByPlaceholder("输入密钥，仅在本机加密保存"),
   ).toHaveCount(0);
-  await frame.getByRole("button", { name: "夜读", exact: true }).click();
+  await frame.getByRole("button", { name: "墨夜", exact: true }).click();
   await frame.getByRole("button", { name: "完成", exact: true }).click();
   await frame
     .getByRole("button", { name: /^收集箱/ })

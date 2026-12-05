@@ -1,4 +1,10 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef } from "react";
+import {
+  forwardRef,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+} from "react";
 import { Annotation, Compartment, EditorState } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
 import {
@@ -22,11 +28,25 @@ import {
   previewField,
 } from "./editor-preview";
 import { editorAccess } from "./editor-access";
-import { FilePlus2, MapPin, MessageSquare } from "lucide-react";
+import {
+  Bold,
+  FilePlus2,
+  Italic,
+  Link2,
+  MapPin,
+  MessageSquare,
+} from "lucide-react";
 import { EditorLinkPreview, type LoadLinkPreview } from "./EditorLinkPreview";
 import type { ChildNoteResult, CodexReviewAnchor } from "../shared/contracts";
 import type { NoteColor } from "../shared/note-colors";
 import { editNoteColor } from "./note-color-editing";
+
+const quickSemanticColors: { value: NoteColor; label: string }[] = [
+  { value: "#2a5f9a", label: "定义蓝" },
+  { value: "#2c6b50", label: "结论绿" },
+  { value: "#8a530f", label: "待核对琥珀" },
+  { value: "#a43f34", label: "误区朱红" },
+];
 import {
   findParentBacklink,
   markdownBodyStart,
@@ -123,10 +143,66 @@ export const Editor = forwardRef<EditorHandle, Props>(
       childAnchor = useRef<ChildNoteAnchor>(null),
       quote = useRef<CodexReviewAnchor>(undefined),
       parentBacklink = useRef<string | undefined>(undefined);
+    const [floatPos, setFloatPos] = useState<{
+      top: number;
+      left: number;
+    } | null>(null);
     current.current = props;
     const canCreateChild = Boolean(props.onCreateChild);
     const canQuote = Boolean(props.onQuote);
     const hasMenu = canCreateChild || canQuote;
+
+    function updateFloatToolbar(v: EditorView) {
+      if (current.current.readOnly || v.composing) {
+        setFloatPos(null);
+        return;
+      }
+      const { from, to, empty } = v.state.selection.main;
+      if (empty || to - from > 4000 || !v.state.sliceDoc(from, to).trim()) {
+        setFloatPos(null);
+        return;
+      }
+      const start = v.coordsAtPos(from);
+      const end = v.coordsAtPos(to);
+      if (!start || !end) {
+        setFloatPos(null);
+        return;
+      }
+      const midX = (start.left + end.right) / 2;
+      const topY = Math.min(start.top, end.top) - 44;
+      setFloatPos({
+        left: Math.max(12, Math.min(window.innerWidth - 360, midX - 160)),
+        top: Math.max(10, topY),
+      });
+    }
+
+    function createChildFromSelection() {
+      const v = view.current;
+      if (!v || !current.current.onCreateChild || v.composing) return;
+      const { state } = v;
+      const selection = state.selection.main;
+      if (selection.empty) return;
+      const content = state.sliceDoc();
+      const bodyStart = Math.max(
+        markdownBodyStart(content),
+        content.startsWith("\uFEFF") ? 1 : 0,
+      );
+      let end = selection.to;
+      if (state.doc.lineAt(end).from === end && end > selection.from) end--;
+      const offset = state.sliceDoc(0, end).length;
+      const rawTitle = state
+        .sliceDoc(selection.from, selection.to)
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 60);
+      setFloatPos(null);
+      current.current.onCreateChild({
+        content,
+        offset: Math.max(offset, bodyStart),
+        placement: offset < bodyStart ? "block" : "inline",
+        title: rawTitle,
+      });
+    }
 
     function openChildMenu(
       v: EditorView,
@@ -427,6 +503,14 @@ export const Editor = forwardRef<EditorHandle, Props>(
               !update.transactions.some((tr) => tr.annotation(savedInsertion))
             )
               current.current.onChange(update.state.sliceDoc());
+            if (
+              update.selectionSet ||
+              update.docChanged ||
+              update.focusChanged
+            ) {
+              if (!update.view.hasFocus) setFloatPos(null);
+              else updateFloatToolbar(update.view);
+            }
           }),
           EditorView.domEventHandlers({
             keydown(event, v) {
@@ -635,6 +719,109 @@ export const Editor = forwardRef<EditorHandle, Props>(
           surface={mount}
           load={props.source ? undefined : props.loadLinkPreview}
         />
+        {floatPos && !props.readOnly && (
+          <div
+            className="editor-float-bar"
+            role="toolbar"
+            aria-label="选区快捷工具栏"
+            style={{ top: floatPos.top, left: floatPos.left }}
+            onMouseDown={(event) => event.preventDefault()}
+          >
+            <button
+              type="button"
+              title="加粗"
+              onClick={() => {
+                const v = view.current;
+                if (!v) return;
+                const { from, to } = v.state.selection.main;
+                const text = v.state.sliceDoc(from, to);
+                v.dispatch({ changes: { from, to, insert: `**${text}**` } });
+                setFloatPos(null);
+              }}
+            >
+              <Bold size={13} />
+            </button>
+            <button
+              type="button"
+              title="斜体"
+              onClick={() => {
+                const v = view.current;
+                if (!v) return;
+                const { from, to } = v.state.selection.main;
+                const text = v.state.sliceDoc(from, to);
+                v.dispatch({ changes: { from, to, insert: `*${text}*` } });
+                setFloatPos(null);
+              }}
+            >
+              <Italic size={13} />
+            </button>
+            <span className="float-sep" />
+            {quickSemanticColors.map((item) => (
+              <button
+                key={item.value}
+                type="button"
+                title={item.label}
+                aria-label={item.label}
+                onClick={() => {
+                  const v = view.current;
+                  if (!v) return;
+                  const edit = editNoteColor(v.state, item.value);
+                  if (edit) v.dispatch(edit);
+                  setFloatPos(null);
+                }}
+              >
+                <span
+                  className="float-color-dot"
+                  style={{ background: item.value }}
+                />
+              </button>
+            ))}
+            <span className="float-sep" />
+            <button
+              type="button"
+              title="转为双链"
+              onClick={() => {
+                const v = view.current;
+                if (!v) return;
+                const { from, to } = v.state.selection.main;
+                const text = v.state.sliceDoc(from, to);
+                v.dispatch({ changes: { from, to, insert: `[[${text}]]` } });
+                setFloatPos(null);
+              }}
+            >
+              <Link2 size={13} />
+            </button>
+            {canCreateChild && (
+              <button
+                type="button"
+                className="float-accent"
+                title="由选中内容新建推导子笔记"
+                onClick={createChildFromSelection}
+              >
+                <FilePlus2 size={13} />
+                子笔记
+              </button>
+            )}
+            {canQuote && (
+              <button
+                type="button"
+                className="float-accent"
+                title="引用选中段落追问 AI"
+                onClick={() => {
+                  const v = view.current;
+                  if (!v) return;
+                  const { from, to } = v.state.selection.main;
+                  const q = quoteRange(v.state, from, to);
+                  setFloatPos(null);
+                  if (q) current.current.onQuote?.(q);
+                }}
+              >
+                <MessageSquare size={13} />
+                追问
+              </button>
+            )}
+          </div>
+        )}
       </>
     );
   },

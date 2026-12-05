@@ -1,10 +1,31 @@
 import { z } from "zod";
-import type { ResearchProfileSnapshot } from "./research-profiles.ts";
+import {
+  researchSelectionSchema,
+  type ResearchProfileSnapshot,
+} from "./research-profiles.ts";
 import { codexOptionsSchema, type CodexOptions } from "./codex-options.ts";
 
 export const PRODUCT = "knowledge-workbench";
 export const API_VERSION = 1;
 export const MANAGED = "KnowledgeWorkbench";
+export type AppTheme = "paper" | "ink";
+export const themeInputSchema = z.enum([
+  "paper",
+  "ink",
+  "forest",
+  "sand",
+  "mist",
+  "night",
+]);
+export function normalizeTheme(value: unknown): AppTheme {
+  return value === "ink" || value === "night" ? "ink" : "paper";
+}
+export type AiGuidanceSummary = {
+  guidePath: string;
+  agentsGuide: string;
+  isolation: string;
+  bundledSkills: { name: string; scope: string; description: string }[];
+};
 export const hashSchema = z.string().regex(/^[a-f0-9]{64}$/);
 export const relativePathSchema = z
   .string()
@@ -133,6 +154,7 @@ export const noteOptimizationInputSchema = z.object({
   referencePaths: z.array(relativePathSchema).max(MAX_OPTIMIZATION_REFERENCES),
   instruction: z.string().max(2000),
   codexOptions: codexOptionsSchema.optional(),
+  researchProfile: researchSelectionSchema.optional(),
 });
 export type NoteOptimizationInput = z.infer<typeof noteOptimizationInputSchema>;
 export type CodexCliStatus = "ready" | "missing" | "signed-out" | "unavailable";

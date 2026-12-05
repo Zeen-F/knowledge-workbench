@@ -9,6 +9,7 @@ import {
   batchExecutorSchema,
   childNoteParentSchema,
   codexReviewInputSchema,
+  normalizeTheme,
   noteOptimizationInputSchema,
   PRODUCT,
   providerSchema,
@@ -16,6 +17,8 @@ import {
   deletedNoteSchema,
   deletedFolderSchema,
   hashSchema,
+  themeInputSchema,
+  type AiGuidanceSummary,
 } from "../shared/contracts.ts";
 import {
   AppError,
@@ -195,13 +198,15 @@ export async function startService(options: ServiceOptions) {
           options.secureStorage !== false &&
           Boolean(options.encrypt && options.decrypt),
       },
-      theme: JSON.parse(
-        String(
-          (
-            db
-              ?.prepare("SELECT value FROM settings WHERE key='theme'")
-              .get() as any
-          )?.value || '"forest"',
+      theme: normalizeTheme(
+        JSON.parse(
+          String(
+            (
+              db
+                ?.prepare("SELECT value FROM settings WHERE key='theme'")
+                .get() as any
+            )?.value || '"paper"',
+          ),
         ),
       ),
       vault: vault
@@ -718,15 +723,51 @@ export async function startService(options: ServiceOptions) {
     res.json({ saved: true });
   });
   app.put("/api/settings/appearance", (req, res) => {
-    const b = z
-      .object({ theme: z.enum(["forest", "sand", "mist", "night"]) })
-      .parse(req.body);
+    const b = z.object({ theme: themeInputSchema }).parse(req.body);
+    const theme = normalizeTheme(b.theme);
     db!
       .prepare(
         "INSERT INTO settings VALUES('theme',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
       )
-      .run(JSON.stringify(b.theme));
-    res.json(b);
+      .run(JSON.stringify(theme));
+    res.json({ theme });
+  });
+  app.get("/api/ai/guidance", (_req, res) => {
+    const runtimeDir =
+      typeof __dirname === "string"
+        ? __dirname
+        : path.join(process.cwd(), "server");
+    const guideFile = path.join(
+      runtimeDir,
+      "../desktop/codex-workspace/AGENTS.md",
+    );
+    let agentsGuide = "";
+    try {
+      agentsGuide = fs.readFileSync(guideFile, "utf8");
+    } catch {
+      agentsGuide = "未能读取运行时 AGENTS 指导文件。";
+    }
+    const payload: AiGuidanceSummary = {
+      guidePath: "desktop/codex-workspace/AGENTS.md",
+      agentsGuide,
+      isolation:
+        "本机 CLI 默认以只读沙箱运行（--ignore-user-config --ignore-rules --sandbox read-only --disable shell_tool --disable apps），不会自动读取未授权的外部全局 Skills 或知识库外文件；所有产出先进入「待审稿」，由人工核对后入库。",
+      bundledSkills: [
+        {
+          name: "organize",
+          scope: "MCP 插件对话整理",
+          description:
+            "按共享批次读取材料与原图，区分原文/想法/推断/待核对，并提交待审草稿。",
+        },
+        {
+          name: "analog-ic-research",
+          scope: "选择「模拟 IC 科研」方案时冻结加载",
+          description:
+            "保留公式、量纲、工艺角/PVT/负载条件与纸间页码；按需附加论文提炼或电路实验参考。",
+        },
+      ],
+    };
+    res.json(payload);
   });
   app.post("/api/settings/provider/test", async (req, res) => {
     const config = validateProvider(providerSchema.parse(req.body));

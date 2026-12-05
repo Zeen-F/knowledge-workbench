@@ -98,7 +98,7 @@ try {
     },
     { token: service.token },
   );
-  await page.goto(service.baseUrl + "/?visual=shanlan");
+  await page.goto(service.baseUrl);
   await page.getByRole("button", { name: /^收集箱/ }).click();
   await page.getByRole("button", { name: /^未分类 \/ 历史收集 ·/ }).click();
   const card = page.locator(".capture-card");

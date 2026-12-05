@@ -24,6 +24,7 @@ type TreeProps = {
   active: string;
   dirty: (path: string) => boolean;
   onOpen: (path: string) => void;
+  onOpenSplit?: (path: string) => void;
 };
 type MenuOpener = (
   button: HTMLButtonElement,
@@ -56,6 +57,7 @@ function NoteTreeItem({
     compact,
     dirty,
     onOpen,
+    onOpenSplit,
     openMenu,
   } = props;
   const [choice, setChoice] = useState<{ active: string; open: boolean }>();
@@ -66,38 +68,54 @@ function NoteTreeItem({
       ? choice.open
       : !compact || activeTrail.has(note.path);
   const button = (
-    <button
-      className={"note-row" + (active === note.path ? " active" : "")}
-      title={note.path}
-      aria-haspopup={openMenu ? "menu" : undefined}
-      onClick={() => onOpen(note.path)}
-      onContextMenu={
-        openMenu &&
-        ((event) => {
-          event.preventDefault();
-          openMenu(event.currentTarget, note, event.clientX, event.clientY);
-        })
-      }
-      onKeyDown={
-        openMenu &&
-        ((event) => {
-          if (
-            event.key !== "ContextMenu" &&
-            !(event.shiftKey && event.key === "F10")
-          )
-            return;
-          event.preventDefault();
-          const bounds = event.currentTarget.getBoundingClientRect();
-          openMenu(event.currentTarget, note, bounds.left, bounds.bottom);
-        })
-      }
-    >
-      <FileText size={14} />
-      <div>
-        <span>{note.title}</span>
-      </div>
-      {dirty(note.path) && <b className="dirty-dot" />}
-    </button>
+    <div className="note-row-wrap">
+      <button
+        className={"note-row" + (active === note.path ? " active" : "")}
+        title={note.path}
+        aria-haspopup={openMenu ? "menu" : undefined}
+        onClick={() => onOpen(note.path)}
+        onContextMenu={
+          openMenu &&
+          ((event) => {
+            event.preventDefault();
+            openMenu(event.currentTarget, note, event.clientX, event.clientY);
+          })
+        }
+        onKeyDown={
+          openMenu &&
+          ((event) => {
+            if (
+              event.key !== "ContextMenu" &&
+              !(event.shiftKey && event.key === "F10")
+            )
+              return;
+            event.preventDefault();
+            const bounds = event.currentTarget.getBoundingClientRect();
+            openMenu(event.currentTarget, note, bounds.left, bounds.bottom);
+          })
+        }
+      >
+        <FileText size={14} />
+        <div>
+          <span>{note.title}</span>
+        </div>
+        {dirty(note.path) && <b className="dirty-dot" />}
+      </button>
+      {onOpenSplit && note.path !== active && (
+        <button
+          type="button"
+          className="note-split-trigger"
+          aria-label={`分屏对照 ${note.title}`}
+          title="在右侧分屏对照打开"
+          onClick={(event) => {
+            event.stopPropagation();
+            onOpenSplit(note.path);
+          }}
+        >
+          分屏
+        </button>
+      )}
+    </div>
   );
   if (!children?.length) return button;
   return (

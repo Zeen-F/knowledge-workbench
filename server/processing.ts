@@ -209,9 +209,13 @@ export class Processing {
     )
       throw new AppError("所选参考笔记总长度超过 15 万字，请减少参考笔记");
     const codexOptions = input.codexOptions ?? this.readCodexDefaults?.();
+    const researchProfile = input.researchProfile
+      ? snapshotResearchProfile(input.researchProfile)
+      : undefined;
     const data = {
       executor: "codex-cli" as const,
       ...(codexOptions ? { codexOptions } : {}),
+      ...(researchProfile ? { researchProfile } : {}),
       instruction: input.instruction,
       sources: [],
       references,

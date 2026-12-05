@@ -520,10 +520,8 @@ try {
     .click();
   await expect(page.locator(".katex-display")).toBeVisible();
   for (const [theme, label] of [
-    ["sand", "暖砂"],
-    ["mist", "雾蓝"],
-    ["night", "夜读"],
-    ["forest", "森林"],
+    ["ink", "墨夜"],
+    ["paper", "素纸"],
   ]) {
     await page.getByRole("button", { name: "设置", exact: true }).click();
     await page.getByRole("button", { name: label, exact: true }).click();

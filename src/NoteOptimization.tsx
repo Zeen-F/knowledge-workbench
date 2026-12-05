@@ -11,6 +11,14 @@ import { Modal, codexCliLabels, useCodexCliStatus } from "./Panels";
 import { isFormalNote } from "./note-navigation";
 import type { CodexOptions } from "../shared/codex-options";
 import { CodexOptionsFields, CodexOptionsSummary } from "./CodexOptions";
+import {
+  GENERAL_PROFILE,
+  RESEARCH_FOCUS,
+  researchProfileLabel,
+  snapshotResearchProfile,
+  type ResearchSelection,
+} from "../shared/research-profiles";
+import { AiGuidanceCard } from "./AiGuidanceCard";
 import { assetUrl } from "./markdown";
 
 type NoteRelations = {
@@ -58,6 +66,12 @@ export function NoteOptimization({
   const cli = useCodexCliStatus(true, true);
   const [pickedCodex, setPickedCodex] = useState<CodexOptions>();
   const codexOptions = pickedCodex ?? cli.defaults;
+  const [researchSelection, setResearchSelection] =
+    useState<ResearchSelection>(GENERAL_PROFILE);
+  const activeProfile = useMemo(
+    () => snapshotResearchProfile(researchSelection),
+    [researchSelection],
+  );
 
   useEffect(() => {
     let active = true;
@@ -125,6 +139,9 @@ export function NoteOptimization({
         referencePaths: selected,
         instruction: instruction.trim(),
         codexOptions: preview ? preview.data.codexOptions : codexOptions,
+        ...(researchSelection.id !== "general"
+          ? { researchProfile: researchSelection }
+          : {}),
       };
       if (preview) {
         const job = await api<Job>("POST", "/note/optimize", {
@@ -167,9 +184,11 @@ export function NoteOptimization({
           <p>
             本机 Codex 将收到这篇笔记和 {preview.data.references.length}{" "}
             篇已选参考的正文，以及目标笔记的{" "}
-            {preview.data.noteRevision.images?.length ?? 0}{" "}
-            张图片。优化稿会进入「待审稿」。
+            {preview.data.noteRevision.images?.length ?? 0} 张图片。整理方案：
+            {researchProfileLabel(preview.data.researchProfile)}
+            。优化稿会进入「待审稿」。
           </p>
+          <AiGuidanceCard profile={preview.data.researchProfile} />
           {preview.data.codexOptions && (
             <CodexOptionsSummary
               value={preview.data.codexOptions}
@@ -250,6 +269,44 @@ export function NoteOptimization({
             disabled={busy || cli.state === "checking"}
             onChange={setPickedCodex}
           />
+          <label>
+            整理指导方案
+            <select
+              value={researchSelection.id}
+              disabled={busy}
+              onChange={(event) =>
+                setResearchSelection({
+                  id: event.target.value as ResearchSelection["id"],
+                  focus: researchSelection.focus,
+                })
+              }
+            >
+              <option value="general">通用知识整理（默认）</option>
+              <option value="analog-ic-research">模拟 IC 科研与推导</option>
+            </select>
+          </label>
+          {researchSelection.id === "analog-ic-research" && (
+            <label>
+              科研重点
+              <select
+                value={researchSelection.focus}
+                disabled={busy}
+                onChange={(event) =>
+                  setResearchSelection({
+                    ...researchSelection,
+                    focus: event.target.value as ResearchSelection["focus"],
+                  })
+                }
+              >
+                {Object.entries(RESEARCH_FOCUS).map(([value, label]) => (
+                  <option key={value} value={value}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          <AiGuidanceCard profile={activeProfile} />
           <label>
             优化要求（可选）
             <textarea

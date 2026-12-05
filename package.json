@@ -9,7 +9,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "lint": "prettier --check server shared src tests scripts/clean-artifacts.mjs scripts/test-reliability-ui.mjs scripts/demo.mjs scripts/test-materials-review.mjs scripts/test-shanlan.mjs",
+    "lint": "prettier --check server shared src tests scripts/clean-artifacts.mjs scripts/test-reliability-ui.mjs scripts/demo.mjs scripts/test-materials-review.mjs",
     "typecheck": "tsc --noEmit",
     "clean:artifacts": "node scripts/clean-artifacts.mjs",
     "demo": "node --import tsx scripts/demo.mjs",
@@ -37,7 +37,6 @@
     "desktop:pack:mac": "npm run build && electron-builder --mac --dir --publish never",
     "desktop:dist:mac": "npm run build && electron-builder --mac --publish never",
     "test:materials-review": "node --import tsx scripts/test-materials-review.mjs",
-    "test:shanlan": "node --import tsx scripts/test-shanlan.mjs",
     "test:inbox-controls": "node --import tsx scripts/test-inbox-controls.mjs",
     "test:desktop-readiness": "node scripts/test-desktop-readiness.mjs"
   },

@@ -198,3 +198,18 @@ Windows 主工作区经 SSH 核验为 `C:\Users\86177\Desktop\File\知识库开�
 - 实测产物对比：`dist/` 由 8.6 MB 降至 1.8 MB，`build/` 由 6.9 MB 降至 1.6 MB，插件 `mcp.cjs` 产物体积由 3.5 MB 降至 760 KB，内嵌面板 `workbench.html` 由 3.4 MB 降至 2.4 MB；临时 macOS 目录包验证 `app.asar` 由 80 MB 降至 6.5 MB，整包由 373 MB 降至 312 MB（验证后已用 `npm run clean:artifacts` 清理 `release/`）。
 - 文档与规范：`AGENTS.md` 改写为面向通用多 Agent 的工作区规范并补充单桌面端与测试后瘦身规则；同步更新 `README.md`、`docs/architecture.md`、`docs/development.md`、`docs/macos.md`、`docs/research-profiles.md` 与 `docs/sidebar-and-subfolders.md`。
 - 本轮已执行验证：`npm run lint`、`npm run typecheck`、`npm run test`（138/138 通过）、`npm run build` 与临时离线 macOS 打包体积核验；本次未替换已安装的 `/Applications/知识工作台.app`（原位应用包 `app.asar` 哈希保持不变），未运行打包后桌面 UI 回归、真实模型或远端 CI。
+
+### 2026-12-06 V2 交互重构、双主题与透明 AI 指导方案
+
+- **视觉与主题重构**：移除旧版四套皮肤（森林/暖砂/雾蓝/夜读）及 `shanlan-preview.css` / `shelf-*.css` / `ShelfPreview.tsx` 等补丁文件，重构 `src/themes.css` 为日间「素纸（`paper`）」与夜间「墨夜（`ink`）」双主题（保留旧配置自动兼容映射），前端 CSS 体积进一步由 67.6 KB 降至 57.2 KB；新增侧栏底部一键日夜切换。
+- **专有知识库核心交互**：
+  - 编辑器新增选区悬浮工具栏（加粗、斜体、四色语义标注、`[[双链]]`、一键新建推导子笔记，审稿模式提供引用追问）；
+  - 新增真实 KaTeX 渲染的右侧并排分屏对照（`splitPath`，打开时自动收起右侧脉络栏保持最多三列）；
+  - 新增全局 `⌘K` 知识库速查与命令面板（支持 `⌘+Enter` 分屏打开）；
+  - 新增编辑器单行「知识身份条」、顶栏显性 `AI 优化` 入口、离线 `*.interactive.html` 演示卡片样式、右侧三标签上下文面板，以及审稿台「主稿 + 推导子笔记」一体化标签页；
+  - 完整保留文件夹嵌套、文件夹/笔记右键改名/移动/删除撤销、侧栏拖拽调宽、多图插入与收集箱筛选回收站能力。
+- **AI 指导方案透明化**：新增 `GET /api/ai/guidance` 与通用 `<AiGuidanceCard>`；在「收集箱整理」和「AI 优化当前笔记」中均支持选择科研指导方案并展开查阅运行时 `AGENTS.md` 规则全文、内置 Skills 与只读沙箱隔离边界。
+- **本轮验证与原位更新**：
+  - 源码与协议检查：`npm run lint`、`npm run typecheck`、`npm run test`（138/138 通过，含双主题兼容与 `/api/ai/guidance` 断言）、`npm run build`、`npm run test:mcp`（9 工具通过）、`KWB_TEST_BROWSER=chrome npm run test:inbox-controls` 通过、`KWB_TEST_BROWSER=chrome npm run test:panel`（22/22 项通过）。
+  - 打包成品验收：离线构建 macOS Apple Silicon 目录包（整包 312 MB，`app.asar` 6.6 MB，SHA-256 `946b0a37c5f21b03e02d432b203274ed256dbcf2459e28c851a59a0e694645c9`），以 `KWB_TEST_EXE` 指向打包成品依次通过 `test:sidebar-subfolder`（12/12 通过）、`test:interactive-notes`（5/5 桌面互动隔离 + 2/2 单元测试通过）与完整 `test:ui`（31/31 通过，含冷启动 218 ms、双主题切换、公式渲染、文件夹管理、子笔记悬停预览与保存失败防退出，已查看日间「素纸」与夜间「墨夜」实机渲染截图）。
+  - 原位替换与清理：正常保存退出旧版桌面端后原位替换 `/Applications/知识工作台.app`，核对 `app.asar`、`icon.icns`（Zeen 图标）及 `~/.knowledge-workbench/` 下 `preferences.json`、`codex-cli-defaults.json`、`launch.json` 校验值一致；已执行 `npm run clean:artifacts` 清理 `release/` 与 `output/` 并删除临时旧包副本。未运行真实外部付费模型调用或远端 CI。

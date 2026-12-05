@@ -64,13 +64,26 @@ test("HTTP requires session, validates origin and persists appearance preference
   );
   assert.equal((await request("/note?path=../escape.md")).status, 400);
   assert.equal(
-    (await request("/settings/appearance", "PUT", { theme: "night" })).status,
+    (await request("/settings/appearance", "PUT", { theme: "ink" })).status,
     200,
   );
-  assert.equal((await (await request("/status")).json()).theme, "night");
+  assert.equal((await (await request("/status")).json()).theme, "ink");
+  assert.equal(
+    (await request("/settings/appearance", "PUT", { theme: "forest" })).status,
+    200,
+  );
+  assert.equal((await (await request("/status")).json()).theme, "paper");
   assert.equal(
     (await request("/settings/appearance", "PUT", { theme: "invalid" })).status,
     400,
+  );
+  const guidanceRes = await request("/ai/guidance");
+  assert.equal(guidanceRes.status, 200);
+  const guidance = await guidanceRes.json();
+  assert.match(guidance.agentsGuide, /优化笔记/);
+  assert.match(guidance.isolation, /只读沙箱/);
+  assert.ok(
+    Array.isArray(guidance.bundledSkills) && guidance.bundledSkills.length >= 2,
   );
 });
 test("MCP sharing is scoped and paused batch rejects reads and writes", async (t) => {

@@ -25,6 +25,7 @@ import {
   X,
 } from "lucide-react";
 import { CaptureTrash } from "./CaptureTrash";
+import { AiGuidanceCard } from "./AiGuidanceCard";
 import { FolderOptions } from "./FolderOptions";
 import type { NoteFolders } from "../shared/note-folders";
 import { CodexConversation, type ReviewMessage } from "./CodexConversation";
@@ -1072,17 +1073,12 @@ export function Inbox({
                 保留原文、用户假设、AI
                 推断、单位与实验条件。配置随本批固定；短笔记不强制填满栏目。上次交付的选择会在本库沿用。
               </p>
-              <details className="research-profile-preview">
-                <summary>
-                  查看科研指令 · v
-                  {snapshotResearchProfile(researchSelection)!.version}
-                </summary>
-                <pre>
-                  {snapshotResearchProfile(researchSelection)!.instructions}
-                </pre>
-              </details>
             </>
           )}
+          <AiGuidanceCard
+            profile={snapshotResearchProfile(researchSelection)}
+            executorLabel={executorLabels[executor]}
+          />
           <label>
             参考笔记（按 {primaryModifier} 多选，可不选）
             <select
@@ -1940,6 +1936,33 @@ export function Review({
                   )}
                 </div>
               </header>
+              {Boolean(proposal.childNotes?.length) && !diff && (
+                <div
+                  className="review-subtabs"
+                  role="tablist"
+                  aria-label="主稿与推导子笔记"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={!childPreview}
+                    onClick={() => setChildPreview(null)}
+                  >
+                    主稿 · {proposal.title}
+                  </button>
+                  {proposal.childNotes!.map((child) => (
+                    <button
+                      key={child.key}
+                      type="button"
+                      role="tab"
+                      aria-selected={childPreview?.key === child.key}
+                      onClick={() => setChildPreview(child)}
+                    >
+                      ↳ {child.title}
+                    </button>
+                  ))}
+                </div>
+              )}
               {diff ? (
                 <>
                   <Diff
@@ -2179,13 +2202,11 @@ export function Settings({
     <Modal title="工作台设置" onClose={onClose}>
       <CaptureShortcutSettings />
       <section className="settings-section">
-        <div className="section-label">界面皮肤</div>
+        <div className="section-label">界面主题</div>
         <div className="theme-choices">
           {[
-            ["forest", "森林"],
-            ["sand", "暖砂"],
-            ["mist", "雾蓝"],
-            ["night", "夜读"],
+            ["paper", "素纸"],
+            ["ink", "墨夜"],
           ].map(([value, label]) => (
             <button
               key={value}
@@ -2205,7 +2226,9 @@ export function Settings({
             </button>
           ))}
         </div>
-        <p className="muted">偏好保存在本机，重新打开后沿用。</p>
+        <p className="muted">
+          日间「素纸」与夜间「墨夜」双主题偏好保存在本机，重新打开后沿用。
+        </p>
       </section>
       {capabilities.codexCli && (
         <section className="settings-section">

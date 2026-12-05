@@ -23,7 +23,7 @@ import {
 import { isFormalNote, notesInFolder } from "./note-navigation";
 import { RecentNotes } from "./RecentNotes";
 import { useSidebarLayout } from "./SidebarLayout";
-import { shelfPreview, ShelfJump, ShelfPreferences } from "./ShelfPreview";
+import { CommandPalette } from "./CommandPalette";
 import { primaryModifier } from "./platform";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -34,6 +34,7 @@ import {
   Check,
   ChevronDown,
   Code2,
+  Columns2,
   Ellipsis,
   FilePenLine,
   FileText,
@@ -46,6 +47,7 @@ import {
   Link2,
   ListTree,
   LoaderCircle,
+  Moon,
   MoveRight,
   NotebookPen,
   PanelLeftClose,
@@ -58,6 +60,7 @@ import {
   Settings2,
   Sigma,
   Sparkles,
+  Sun,
   Trash2,
   X,
 } from "lucide-react";
@@ -72,7 +75,7 @@ import type {
   NoteSummary,
   Proposal,
 } from "../shared/contracts";
-import { MANAGED } from "../shared/contracts";
+import { MANAGED, normalizeTheme } from "../shared/contracts";
 import {
   api,
   fileData,
@@ -119,26 +122,25 @@ function editorLink(href: string): { target: string; style: LinkStyle } {
 
 export default function App() {
   const sidebar = useSidebarLayout();
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [splitPath, setSplitPath] = useState("");
+  const [contextTab, setContextTab] = useState<"outline" | "links" | "ai">(
+    "outline",
+  );
   useEffect(() => {
-    if (!shelfPreview) return;
-    const search = (event: KeyboardEvent) => {
+    const onShortcut = (event: KeyboardEvent) => {
       if (
         (event.ctrlKey || event.metaKey) &&
         event.key.toLowerCase() === "k" &&
         !document.querySelector('dialog[open], [aria-modal="true"]')
       ) {
         event.preventDefault();
-        if (sidebar.collapsed) sidebar.toggle();
-        requestAnimationFrame(() =>
-          document
-            .querySelector<HTMLInputElement>(".search-box input")
-            ?.focus(),
-        );
+        setPaletteOpen((open) => !open);
       }
     };
-    window.addEventListener("keydown", search);
-    return () => window.removeEventListener("keydown", search);
-  }, [sidebar.collapsed, sidebar.toggle]);
+    window.addEventListener("keydown", onShortcut);
+    return () => window.removeEventListener("keydown", onShortcut);
+  }, []);
   const [status, setStatus] = useState<any>(null),
     [notes, setNotes] = useState<NoteSummary[]>([]),
     [captures, setCaptures] = useState<Capture[]>([]),
@@ -294,7 +296,7 @@ export default function App() {
     if (generation !== refreshGeneration.current) return;
     setStatus(next);
     statusRef.current = next;
-    document.documentElement.dataset.theme = next.theme || "forest";
+    document.documentElement.dataset.theme = normalizeTheme(next.theme);
     if (!next.vault) return;
     const [n, c, j, p, f] = await Promise.all([
       api<NoteSummary[]>("GET", "/notes"),
@@ -360,48 +362,73 @@ export default function App() {
       }
     }
   }
+  async function loadTabIfNeeded(path: string, generation?: number) {
+    if (tabs.current[path]) return true;
+    const note = await api<Note>(
+        "GET",
+        "/note?path=" + encodeURIComponent(path),
+      ),
+      original = note.owner === "paperdesk" ? note.body || "" : note.content;
+    if (generation !== undefined && generation !== openGeneration.current)
+      return false;
+    let draft = note.draft;
+    try {
+      const stored = localStorage.getItem(localKey(path));
+      if (stored) {
+        const candidate = JSON.parse(stored);
+        if (!draft || candidate.savedAt > draft.savedAt) draft = candidate;
+      }
+    } catch {}
+    const recovered = draft && draft.content !== original;
+    tabs.current[path] = {
+      note,
+      content: recovered ? draft!.content : original,
+      hash: recovered ? draft!.baseHash : note.hash,
+      dirty: Boolean(recovered),
+      generation: 0,
+      status: recovered
+        ? draft!.baseHash === note.hash
+          ? "draft"
+          : "conflict"
+        : "saved",
+      ...(recovered && draft!.baseHash !== note.hash
+        ? {
+            latest: note,
+            error: "恢复的草稿与当前文件版本不同，请核对差异。",
+          }
+        : {}),
+    };
+    setTabOrder((prev) => (prev.includes(path) ? prev : [...prev, path]));
+    if (recovered) notify("已恢复未提交草稿，请核对后保存。");
+    return true;
+  }
+  async function openSplitNote(path: string) {
+    if (inboxLeave.current && !(await inboxLeave.current())) return;
+    try {
+      await loadTabIfNeeded(path);
+      setSplitPath(path);
+      setRight(false);
+      setView("all");
+      render();
+    } catch (e) {
+      notify((e as Error).message, true);
+    }
+  }
+  function toggleQuickTheme() {
+    const current = normalizeTheme(
+      statusRef.current?.theme || document.documentElement.dataset.theme,
+    );
+    const next = current === "ink" ? "paper" : "ink";
+    document.documentElement.dataset.theme = next;
+    void api("PUT", "/settings/appearance", { theme: next })
+      .then(() => refresh())
+      .catch((e) => notify(e.message, true));
+  }
   async function openNote(path: string, childPath?: string) {
     if (inboxLeave.current && !(await inboxLeave.current())) return;
     const generation = ++openGeneration.current;
     try {
-      if (!tabs.current[path]) {
-        const note = await api<Note>(
-            "GET",
-            "/note?path=" + encodeURIComponent(path),
-          ),
-          original =
-            note.owner === "paperdesk" ? note.body || "" : note.content;
-        if (generation !== openGeneration.current) return;
-        let draft = note.draft;
-        try {
-          const stored = localStorage.getItem(localKey(path));
-          if (stored) {
-            const candidate = JSON.parse(stored);
-            if (!draft || candidate.savedAt > draft.savedAt) draft = candidate;
-          }
-        } catch {}
-        const recovered = draft && draft.content !== original;
-        tabs.current[path] = {
-          note,
-          content: recovered ? draft!.content : original,
-          hash: recovered ? draft!.baseHash : note.hash,
-          dirty: Boolean(recovered),
-          generation: 0,
-          status: recovered
-            ? draft!.baseHash === note.hash
-              ? "draft"
-              : "conflict"
-            : "saved",
-          ...(recovered && draft!.baseHash !== note.hash
-            ? {
-                latest: note,
-                error: "恢复的草稿与当前文件版本不同，请核对差异。",
-              }
-            : {}),
-        };
-        setTabOrder((prev) => (prev.includes(path) ? prev : [...prev, path]));
-        if (recovered) notify("已恢复未提交草稿，请核对后保存。");
-      }
+      if (!(await loadTabIfNeeded(path, generation))) return;
       if (childPath) {
         const references = noteBodyLinks(tabs.current[path].content).filter(
           ({ target, style }) =>
@@ -1160,23 +1187,22 @@ export default function App() {
       >
         <div className="brand">
           <div className="brand-mark">
-            <NotebookPen size={25} strokeWidth={1.4} />
+            <NotebookPen size={22} strokeWidth={1.6} />
           </div>
           <div>
             <strong>知识工作台</strong>
-            <span>KNOWLEDGE WORKBENCH</span>
+            <span>专有知识库</span>
           </div>
-          {shelfPreview && (
-            <ShelfJump
-              noun="笔记"
-              items={workspaceNotes.map((note) => ({
-                id: note.path,
-                title: note.title,
-                detail: note.path,
-              }))}
-              onOpen={openNote}
-            />
-          )}
+          <button
+            type="button"
+            className="icon"
+            aria-label="全局检索与命令"
+            title={`快速搜索知识点或命令 (${primaryModifier} K)`}
+            onClick={() => setPaletteOpen(true)}
+            disabled={!status?.vault}
+          >
+            <Search size={15} />
+          </button>
         </div>
         <button
           className="vault-switch"
@@ -1307,7 +1333,7 @@ export default function App() {
               if (["inbox", "review"].includes(view)) navigate("all");
             }}
           />
-          <kbd>{shelfPreview ? `${primaryModifier} K` : "⌕"}</kbd>
+          <kbd>{primaryModifier} K</kbd>
         </label>
         <nav aria-label="工作台导航">
           {sections.map((s) => (
@@ -1362,6 +1388,7 @@ export default function App() {
             dirty={(p) => Boolean(tabs.current[p]?.dirty)}
             canOptimize={Boolean(status?.capabilities?.noteOptimization)}
             onOpen={(p) => void openNote(p)}
+            onOpenSplit={(p) => void openSplitNote(p)}
             onFolderMenu={openFolderMenu}
             onAction={(action, note) => {
               if (action === "title") setTitleEdit({ note, value: note.title });
@@ -1378,20 +1405,40 @@ export default function App() {
             </p>
           )}
         </div>
-        {shelfPreview && <ShelfPreferences />}
         <footer className="sidebar-footer">
           <div>
             <i className={status?.vault ? "connected" : ""} />
             <span>{status?.vault ? "文件保存在知识库" : "尚未打开知识库"}</span>
           </div>
-          <button
-            className="icon"
-            aria-label="设置"
-            onClick={() => setSettings(true)}
-            disabled={!status?.vault}
-          >
-            <Settings2 size={17} />
-          </button>
+          <div style={{ display: "flex", alignItems: "center", gap: "4px" }}>
+            {status?.vault && (
+              <button
+                type="button"
+                className="sidebar-theme-btn"
+                aria-label="切换日夜主题"
+                title="切换日间「素纸」/ 夜间「墨夜」主题"
+                onClick={toggleQuickTheme}
+              >
+                {normalizeTheme(status?.theme) === "ink" ? (
+                  <>
+                    <Sun size={12} /> 素纸
+                  </>
+                ) : (
+                  <>
+                    <Moon size={12} /> 墨夜
+                  </>
+                )}
+              </button>
+            )}
+            <button
+              className="icon"
+              aria-label="设置"
+              onClick={() => setSettings(true)}
+              disabled={!status?.vault}
+            >
+              <Settings2 size={17} />
+            </button>
+          </div>
         </footer>
         {sidebar.separator}
       </aside>
@@ -1423,12 +1470,29 @@ export default function App() {
             </strong>
           </div>
           <div className="header-meta">
-            <span className="local-badge">LOCAL FIRST</span>
+            {status?.vault && (
+              <button
+                type="button"
+                className="secondary"
+                style={{ padding: "4px 9px", fontSize: "12px" }}
+                onClick={() => setPaletteOpen(true)}
+                title={`全局知识检索与命令 (${primaryModifier} K)`}
+              >
+                <Search size={13} />
+                速查 <kbd>{primaryModifier}K</kbd>
+              </button>
+            )}
             {t && !["inbox", "review"].includes(view) && (
               <button
                 className="icon"
                 aria-label="切换信息侧栏"
-                onClick={() => setRight((v) => !v)}
+                onClick={() => {
+                  setRight((v) => {
+                    const next = !v;
+                    if (next) setSplitPath("");
+                    return next;
+                  });
+                }}
               >
                 <PanelRightClose size={17} />
               </button>
@@ -1657,6 +1721,27 @@ export default function App() {
                       />
                     </div>
                     <div>
+                      {status?.capabilities?.noteOptimization &&
+                        t.note.owner !== "paperdesk" && (
+                          <button
+                            className="toolbar-ai-btn"
+                            title="交给 AI 结合关联笔记优化当前笔记（自动识别正文批注与推导请求）"
+                            onClick={() => setOptimizing(t.note)}
+                          >
+                            <Sparkles size={14} />
+                            AI 优化
+                          </button>
+                        )}
+                      {splitPath && (
+                        <button
+                          className="mode-active"
+                          title="关闭右侧分屏对照"
+                          onClick={() => setSplitPath("")}
+                        >
+                          <Columns2 size={15} />
+                          关分屏
+                        </button>
+                      )}
                       <button
                         className={source ? "mode-active" : ""}
                         onClick={() => setSource((s) => !s)}
@@ -1679,6 +1764,59 @@ export default function App() {
                         <MoveRight size={16} />
                       </button>
                     </div>
+                  </div>
+                  <div className="note-meta-ribbon" aria-label="知识身份信息">
+                    <span className="meta-pill">
+                      {workspaceLabel(noteFolder(t.note.path), folders.root) ||
+                        folders.root}
+                    </span>
+                    <span
+                      className={`meta-pill ${t.note.status === "canonical" ? "status-canonical" : "status-working"}`}
+                    >
+                      {t.note.status === "canonical"
+                        ? "已验证 canonical"
+                        : t.note.status === "working"
+                          ? "整理中 working"
+                          : t.note.status}
+                    </span>
+                    {t.note.parentPath && (
+                      <button
+                        type="button"
+                        className="meta-pill meta-link"
+                        onClick={() => void openNote(t.note.parentPath!)}
+                      >
+                        ↑ 父笔记：
+                        {notes.find((n) => n.path === t.note.parentPath)
+                          ?.title || t.note.parentPath}
+                      </button>
+                    )}
+                    {t.note.tags.slice(0, 4).map((tag) => (
+                      <span key={tag} className="meta-pill">
+                        #{tag}
+                      </span>
+                    ))}
+                    {Boolean((t.note.metadata.kb_source as any)?.paperdesk) && (
+                      <button
+                        type="button"
+                        className="meta-pill meta-link"
+                        onClick={() => {
+                          const src = t.note.metadata.kb_source as any;
+                          void openResolvedExternal(
+                            async () =>
+                              (
+                                await api(
+                                  "GET",
+                                  `/paperdesk/source?sourceId=${encodeURIComponent(src.id)}`,
+                                )
+                              ).url,
+                          ).catch((e) => notify(e.message, true));
+                        }}
+                      >
+                        纸间 PDF 第{" "}
+                        {(t.note.metadata.kb_source as any).paperdesk.page} 页
+                        ↗
+                      </button>
+                    )}
                   </div>
                   {t.status === "conflict" && (
                     <div className="conflict-banner">
@@ -1760,131 +1898,283 @@ export default function App() {
                     </span>
                   </footer>
                 </section>
-                {right && (
+                {splitPath && tabs.current[splitPath] && (
+                  <section
+                    className="split-derivation-pane"
+                    aria-label="分屏对照笔记"
+                  >
+                    <header className="split-pane-header">
+                      <div className="split-pane-title">
+                        <Columns2 size={14} />
+                        <strong>{tabs.current[splitPath].note.title}</strong>
+                      </div>
+                      <div className="split-pane-actions">
+                        <button
+                          type="button"
+                          className="secondary"
+                          style={{ padding: "3px 8px", fontSize: "11.5px" }}
+                          onClick={() => {
+                            const target = splitPath;
+                            setSplitPath("");
+                            void openNote(target);
+                          }}
+                        >
+                          在主区打开
+                        </button>
+                        <button
+                          type="button"
+                          className="icon"
+                          aria-label="关闭分屏对照"
+                          onClick={() => setSplitPath("")}
+                        >
+                          <X size={14} />
+                        </button>
+                      </div>
+                    </header>
+                    <Editor
+                      key={"split:" + splitPath}
+                      path={splitPath}
+                      content={tabs.current[splitPath].content}
+                      source={false}
+                      onChange={(content) => change(splitPath, content)}
+                      onImages={insertImages}
+                      onLink={followLink}
+                      loadLinkPreview={loadLinkPreview}
+                    />
+                  </section>
+                )}
+                {right && !splitPath && (
                   <aside className="context-panel">
                     <div className="context-title">
                       <ListTree size={16} />
                       <strong>笔记脉络</strong>
                     </div>
-                    <div className="note-properties">
-                      <span>
-                        {t.note.parentPath
-                          ? "子笔记"
-                          : t.note.owner === "paperdesk"
-                            ? "文献阅读笔记"
-                            : "笔记"}
-                      </span>
-                      <span>
-                        {t.note.status === "canonical"
-                          ? "Canonical"
-                          : t.note.status === "working"
-                            ? "持续完善"
-                            : t.note.status}
-                      </span>
-                    </div>
-                    <section>
-                      <h3>目录</h3>
-                      {outline.map(({ title, level, offset }) => (
-                        <button
-                          className="outline-link"
-                          key={offset}
-                          style={{ paddingLeft: (level - 2) * 10 }}
-                          onClick={() => {
-                            editor.current?.goTo(offset);
-                          }}
-                        >
-                          {title}
-                        </button>
-                      ))}
-                    </section>
-                    <section>
-                      <h3>相关笔记</h3>
-                      {relations?.outgoing?.length ? (
-                        relations.outgoing
-                          .slice(0, 10)
+                    {relations?.outgoing?.some(
+                      (link: any) => link.kind === "interactive",
+                    ) && (
+                      <section style={{ marginBottom: "8px" }}>
+                        <h3>配套离线互动演示</h3>
+                        {relations.outgoing
+                          .filter((link: any) => link.kind === "interactive")
                           .map((link: any, i: number) => (
                             <button
                               key={i}
                               className="related-link"
-                              title={
-                                link.sha256
-                                  ? `SHA-256: ${link.sha256}`
-                                  : link.to_ref
+                              style={{ fontWeight: 600 }}
+                              onClick={() =>
+                                void followLink(link.to_ref, link.label)
                               }
-                              onClick={() => {
-                                if (link.kind === "asset") setAttachment(link);
-                                else if (link.kind === "interactive")
-                                  void followLink(link.to_ref, link.label);
-                                else if (link.resolved)
-                                  void openNote(link.to_ref);
-                                else {
-                                  setQuery(link.to_ref);
-                                  notify("已按链接内容查找笔记");
-                                }
-                              }}
                             >
-                              <Link2 size={12} />
                               {link.label || link.to_ref}
                             </button>
-                          ))
-                      ) : (
-                        <p>用 [[笔记标题]] 连接已有理解。</p>
-                      )}
-                    </section>
-                    <section>
-                      <h3>被哪些笔记引用</h3>
-                      {relations?.incoming?.length ? (
-                        relations.incoming.map((link: any, i: number) => (
-                          <button
-                            key={i}
-                            className="related-link"
-                            onClick={() => void openNote(link.from_path)}
-                          >
-                            <ArrowLeft size={12} />
-                            {notes.find((n) => n.path === link.from_path)
-                              ?.title || link.from_path}
-                          </button>
-                        ))
-                      ) : (
-                        <p>新的连接会出现在这里。</p>
-                      )}
-                    </section>
-                    {Boolean(t.note.metadata.kb_source) && (
-                      <section>
-                        <h3>材料来源</h3>
-                        <p>
-                          {(t.note.metadata.kb_source as any).paperdesk
-                            ? `${(t.note.metadata.kb_source as any).paperdesk.title} · PDF 第 ${(t.note.metadata.kb_source as any).paperdesk.page} 页`
-                            : String((t.note.metadata.kb_source as any).kind)}
-                        </p>
-                        {(t.note.metadata.kb_source as any).paperdesk && (
-                          <button
-                            className="secondary"
-                            onClick={() => {
-                              const source = t.note.metadata.kb_source as any;
-                              void openResolvedExternal(
-                                async () =>
-                                  (
-                                    await api(
-                                      "GET",
-                                      `/paperdesk/source?sourceId=${encodeURIComponent(source.id)}`,
-                                    )
-                                  ).url,
-                              ).catch((e) => notify(e.message, true));
-                            }}
-                          >
-                            回到纸间原页
-                            <ArrowUpRight size={13} />
-                          </button>
-                        )}
+                          ))}
                       </section>
                     )}
-                    <div className="context-note">
-                      <span>留一点余地，给下一次理解。</span>
-                      <p>
-                        工作中的笔记可以有疑问。确认过的来源和适用条件，比一份看似完整的结论更有用。
-                      </p>
+                    <div
+                      className="context-tabs"
+                      role="tablist"
+                      aria-label="知识上下文视图"
+                    >
+                      {(
+                        [
+                          ["outline", "脉络"],
+                          ["links", "连接与附件"],
+                          ["ai", "AI 与来源"],
+                        ] as const
+                      ).map(([key, label]) => (
+                        <button
+                          key={key}
+                          type="button"
+                          role="tab"
+                          aria-selected={contextTab === key}
+                          onClick={() => setContextTab(key)}
+                        >
+                          {label}
+                        </button>
+                      ))}
                     </div>
+                    {contextTab === "outline" && (
+                      <>
+                        <div className="note-properties">
+                          <span>
+                            {t.note.parentPath
+                              ? "推导子笔记"
+                              : t.note.owner === "paperdesk"
+                                ? "文献阅读笔记"
+                                : "知识笔记"}
+                          </span>
+                          <span>
+                            {t.note.status === "canonical"
+                              ? "Canonical"
+                              : t.note.status === "working"
+                                ? "持续完善"
+                                : t.note.status}
+                          </span>
+                        </div>
+                        <section>
+                          <h3>目录</h3>
+                          {outline.length ? (
+                            outline.map(({ title, level, offset }) => (
+                              <button
+                                className="outline-link"
+                                key={offset}
+                                style={{ paddingLeft: (level - 2) * 10 }}
+                                onClick={() => {
+                                  editor.current?.goTo(offset);
+                                }}
+                              >
+                                {title}
+                              </button>
+                            ))
+                          ) : (
+                            <p>使用二级、三级标题自动生成目录。</p>
+                          )}
+                        </section>
+                        {notes.some((n) => n.parentPath === t.note.path) && (
+                          <section>
+                            <h3>推导子笔记</h3>
+                            {notes
+                              .filter((n) => n.parentPath === t.note.path)
+                              .map((child) => (
+                                <div key={child.path} className="note-row-wrap">
+                                  <button
+                                    className="related-link"
+                                    onClick={() => void openNote(child.path)}
+                                  >
+                                    ↳ {child.title}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="note-split-trigger"
+                                    style={{ opacity: 1 }}
+                                    onClick={() =>
+                                      void openSplitNote(child.path)
+                                    }
+                                  >
+                                    分屏
+                                  </button>
+                                </div>
+                              ))}
+                          </section>
+                        )}
+                      </>
+                    )}
+                    {contextTab === "links" && (
+                      <>
+                        <section>
+                          <h3>相关笔记与附件</h3>
+                          {relations?.outgoing?.length ? (
+                            relations.outgoing
+                              .slice(0, 12)
+                              .map((link: any, i: number) => (
+                                <button
+                                  key={i}
+                                  className="related-link"
+                                  title={
+                                    link.sha256
+                                      ? `SHA-256: ${link.sha256}`
+                                      : link.to_ref
+                                  }
+                                  onClick={() => {
+                                    if (link.kind === "asset")
+                                      setAttachment(link);
+                                    else if (link.kind === "interactive")
+                                      void followLink(link.to_ref, link.label);
+                                    else if (link.resolved)
+                                      void openNote(link.to_ref);
+                                    else {
+                                      setQuery(link.to_ref);
+                                      notify("已按链接内容查找笔记");
+                                    }
+                                  }}
+                                >
+                                  <Link2 size={12} />
+                                  {link.label || link.to_ref}
+                                </button>
+                              ))
+                          ) : (
+                            <p>用 [[笔记标题]] 连接已有理解。</p>
+                          )}
+                        </section>
+                        <section>
+                          <h3>被哪些笔记引用</h3>
+                          {relations?.incoming?.length ? (
+                            relations.incoming.map((link: any, i: number) => (
+                              <button
+                                key={i}
+                                className="related-link"
+                                onClick={() => void openNote(link.from_path)}
+                              >
+                                <ArrowLeft size={12} />
+                                {notes.find((n) => n.path === link.from_path)
+                                  ?.title || link.from_path}
+                              </button>
+                            ))
+                          ) : (
+                            <p>新的反向连接会出现在这里。</p>
+                          )}
+                        </section>
+                      </>
+                    )}
+                    {contextTab === "ai" && (
+                      <>
+                        {status?.capabilities?.noteOptimization &&
+                          t.note.owner !== "paperdesk" && (
+                            <section>
+                              <h3>AI 协同整理</h3>
+                              <p>
+                                结合关联参考笔记回答文中批注、补全推导或拆分独立子笔记，结果先进入「待审稿」。
+                              </p>
+                              <button
+                                className="primary"
+                                style={{ width: "100%" }}
+                                onClick={() => setOptimizing(t.note)}
+                              >
+                                <Sparkles size={14} /> 交给 AI 优化此笔记
+                              </button>
+                            </section>
+                          )}
+                        {Boolean(t.note.metadata.kb_source) && (
+                          <section>
+                            <h3>材料来源</h3>
+                            <p>
+                              {(t.note.metadata.kb_source as any).paperdesk
+                                ? `${(t.note.metadata.kb_source as any).paperdesk.title} · PDF 第 ${(t.note.metadata.kb_source as any).paperdesk.page} 页`
+                                : String(
+                                    (t.note.metadata.kb_source as any).kind,
+                                  )}
+                            </p>
+                            {(t.note.metadata.kb_source as any).paperdesk && (
+                              <button
+                                className="secondary"
+                                onClick={() => {
+                                  const source = t.note.metadata
+                                    .kb_source as any;
+                                  void openResolvedExternal(
+                                    async () =>
+                                      (
+                                        await api(
+                                          "GET",
+                                          `/paperdesk/source?sourceId=${encodeURIComponent(source.id)}`,
+                                        )
+                                      ).url,
+                                  ).catch((e) => notify(e.message, true));
+                                }}
+                              >
+                                回到纸间原页
+                                <ArrowUpRight size={13} />
+                              </button>
+                            )}
+                          </section>
+                        )}
+                        <div className="context-note">
+                          <span>留一点余地，给下一次理解。</span>
+                          <p>
+                            工作中的笔记可以有疑问。确认过的来源、推导过程和适用条件，比一份看似完整的结论更有用。
+                          </p>
+                        </div>
+                      </>
+                    )}
                   </aside>
                 )}
               </div>
@@ -2337,6 +2627,24 @@ export default function App() {
           </footer>
         </Modal>
       )}
+      <CommandPalette
+        open={paletteOpen}
+        notes={workspaceNotes}
+        theme={normalizeTheme(status?.theme)}
+        onClose={() => setPaletteOpen(false)}
+        onOpenNote={(path) => void openNote(path)}
+        onOpenSplit={(path) => void openSplitNote(path)}
+        onToggleTheme={toggleQuickTheme}
+        onNewNote={startCreate}
+        onNewFolder={() => setFolderCreating(true)}
+        onNavigate={(next) => void navigate(next)}
+        onRefresh={() =>
+          void api("POST", "/refresh")
+            .then(() => refresh())
+            .then(() => notify("已重新读取知识库"))
+            .catch((e) => notify(e.message, true))
+        }
+      />
     </div>
   );
 }
