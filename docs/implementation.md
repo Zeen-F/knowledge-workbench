@@ -213,3 +213,13 @@ Windows 主工作区经 SSH 核验为 `C:\Users\86177\Desktop\File\知识库开�
   - 源码与协议检查：`npm run lint`、`npm run typecheck`、`npm run test`（138/138 通过，含双主题兼容与 `/api/ai/guidance` 断言）、`npm run build`、`npm run test:mcp`（9 工具通过）、`KWB_TEST_BROWSER=chrome npm run test:inbox-controls` 通过、`KWB_TEST_BROWSER=chrome npm run test:panel`（22/22 项通过）。
   - 打包成品验收：离线构建 macOS Apple Silicon 目录包（整包 312 MB，`app.asar` 6.6 MB，SHA-256 `946b0a37c5f21b03e02d432b203274ed256dbcf2459e28c851a59a0e694645c9`），以 `KWB_TEST_EXE` 指向打包成品依次通过 `test:sidebar-subfolder`（12/12 通过）、`test:interactive-notes`（5/5 桌面互动隔离 + 2/2 单元测试通过）与完整 `test:ui`（31/31 通过，含冷启动 218 ms、双主题切换、公式渲染、文件夹管理、子笔记悬停预览与保存失败防退出，已查看日间「素纸」与夜间「墨夜」实机渲染截图）。
   - 原位替换与清理：正常保存退出旧版桌面端后原位替换 `/Applications/知识工作台.app`，核对 `app.asar`、`icon.icns`（Zeen 图标）及 `~/.knowledge-workbench/` 下 `preferences.json`、`codex-cli-defaults.json`、`launch.json` 校验值一致；已执行 `npm run clean:artifacts` 清理 `release/` 与 `output/` 并删除临时旧包副本。未运行真实外部付费模型调用或远端 CI。
+
+### 2026-12-06 V2 空间布局与 HTML 原型 1:1 对齐
+
+- **侧栏瘦身（8 层 → 3 层紧凑头）**：移除旧版大字号 `.brand` 区块与整行绿色新建按钮，压缩为单行 44 px 顶部栏（`Z` 标识 + 知识库切换 + `🔍` 全局速查 / `＋` 新建笔记）、单行三栏横向分段导航（`全部笔记` | `收集箱` | `待审稿`）、单行并排范围/文件夹工作区筛选与紧凑搜索框，将侧栏 ~75% 垂直空间还给专题文件夹与父子推导树；同步收紧目录行与文件夹行间距，并将下拉选项缩短为「整个仓库」消除截断。
+- **主区顶栏合一（4 栏 → 1 栏 44 px）**：取消独立 `.app-header` 面包屑栏与常驻 `.editor-toolbar` 格式化栏，将侧栏开关、圆角标签页与 `速查 ⌘K`、`分屏`、`即时渲染/源码`、`AI 优化`、`⋯ 插入与笔记工具` 弹出菜单（含加粗/斜体/颜色/双链、公式/图片/目录插入、历史快照与重命名/移动）、右栏开关统一进单行 44 px 顶栏；知识身份条（`.note-meta-ribbon`）去边框融入正文顶部；取消按钮背景切换过渡，消除深色主题瞬切灰闪。
+- **右侧上下文面板对齐**：改为与左侧一致的 `var(--side)` 衬底与 40 px 单行三标签顶栏（`脉络` / `连接` / `AI·来源`），消除双行折行。
+- **本轮验证与原位更新**：
+  - 本地源码与协议：`npm run lint`、`npm run typecheck`、`npm run test`（138/138 通过）、`npm run build`、`npm run test:mcp`（9 工具通过）、`KWB_TEST_BROWSER=chrome npm run test:inbox-controls` 通过、`KWB_TEST_BROWSER=chrome npm run test:panel`（22/22 项通过）。
+  - 打包成品验收：离线构建 macOS Apple Silicon 目录包（整包 312 MB，`app.asar` 6.6 MB，SHA-1 `d4a70fe4207c77abf4db4b18885b5b431128e544`），`KWB_TEST_EXE` 指向成品依次通过 `test:sidebar-subfolder`（12/12）、`test:interactive-notes`（5/5 + 2/2）及 `test:ui`（31/31，冷启动 234 ms，重启 200 ms），并直接审阅日间「素纸」与夜间「墨夜」实机截图确认与原型一致、深色无灰闪。
+  - 原位替换与清理：正常退出旧版后原位更新 `/Applications/知识工作台.app`，校验 `icon.icns`（SHA-1 `c113acaee0b2fd944dcf338001bce3115ea4c1a9`）与 `~/.knowledge-workbench/` 配置未变并重新拉起应用；执行 `npm run clean:artifacts` 清理全部 `release/` 与 `output/` 产物。未运行真实外部模型调用或远端 CI。

@@ -30,7 +30,6 @@ import {
   ArrowLeft,
   ArrowUpRight,
   Bold,
-  BookOpen,
   Check,
   ChevronDown,
   Code2,
@@ -49,7 +48,6 @@ import {
   LoaderCircle,
   Moon,
   MoveRight,
-  NotebookPen,
   PanelLeftClose,
   PanelLeftOpen,
   PanelRightClose,
@@ -167,6 +165,8 @@ export default function App() {
   const [folderActionPending, setFolderActionPending] = useState(false);
   const folderMenu = useRef<HTMLDivElement>(null);
   const folderMenuPath = useRef("");
+  const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
+  const toolsMenuRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const dismiss = (event: PointerEvent) => {
       const menu = folderMenu.current;
@@ -175,9 +175,21 @@ export default function App() {
         !event.composedPath().includes(menu)
       )
         menu.hidePopover();
+      if (
+        toolsMenuRef.current &&
+        !event.composedPath().includes(toolsMenuRef.current)
+      )
+        setToolsMenuOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setToolsMenuOpen(false);
     };
     document.addEventListener("pointerdown", dismiss, true);
-    return () => document.removeEventListener("pointerdown", dismiss, true);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", dismiss, true);
+      document.removeEventListener("keydown", onKey);
+    };
   }, []);
   const [workspace, setWorkspace] = useState("");
   const workspaceLibrary = useRef("");
@@ -1170,12 +1182,33 @@ export default function App() {
     {
       key: "all",
       label: "全部笔记",
-      icon: BookOpen,
       count: workspaceNotes.length,
     },
-    { key: "inbox", label: "收集箱", icon: InboxIcon, count: captures.length },
-    { key: "review", label: "待审稿", icon: Sparkles, count: pending },
+    { key: "inbox", label: "收集箱", count: captures.length },
+    { key: "review", label: "待审稿", count: pending },
   ];
+  const visibleTabs = tabOrder.filter(
+    (p) => effectiveScope === "vault" || p.startsWith(`${folders.root}/`),
+  );
+  function handleQuickSplit() {
+    if (splitPath) {
+      setSplitPath("");
+      return;
+    }
+    if (!t) return;
+    const firstChild = notes.find((n) => n.parentPath === t.note.path);
+    if (firstChild) {
+      void openSplitNote(firstChild.path);
+      return;
+    }
+    const otherTab = visibleTabs.find((p) => p !== active);
+    if (otherTab) {
+      void openSplitNote(otherTab);
+      return;
+    }
+    setPaletteOpen(true);
+    notify("在速查面板按 ⌘+Enter 可在右侧分屏打开任意笔记");
+  }
   return (
     <div
       className={`app-shell${sidebar.collapsed ? " sidebar-collapsed" : ""}${sidebar.dragging ? " sidebar-dragging" : ""}`}
@@ -1185,90 +1218,112 @@ export default function App() {
         className="sidebar"
         style={{ width: sidebar.width }}
       >
-        <div className="brand">
-          <div className="brand-mark">
-            <NotebookPen size={22} strokeWidth={1.6} />
-          </div>
-          <div>
-            <strong>知识工作台</strong>
-            <span>专有知识库</span>
-          </div>
+        <div className="sidebar-topbar">
           <button
-            type="button"
-            className="icon"
-            aria-label="全局检索与命令"
-            title={`快速搜索知识点或命令 (${primaryModifier} K)`}
-            onClick={() => setPaletteOpen(true)}
-            disabled={!status?.vault}
-          >
-            <Search size={15} />
-          </button>
-        </div>
-        <button
-          className="vault-switch"
-          disabled={!status?.capabilities?.chooseVault}
-          title={
-            status?.capabilities?.chooseVault
-              ? `选择知识库或子文件夹${status?.vault ? `\n所属知识库：${status.vault.root}\n当前目录：${status.vault.scope || status.vault.root}` : ""}`
-              : "此浏览器服务已固定知识库，请在桌面应用选库"
-          }
-          onClick={() => {
-            if (window.workbench)
-              void flushAll()
-                .then(() => window.workbench!.chooseVault())
-                .catch((e) => notify(e.message, true));
-            else notify("切换知识库请使用桌面应用。");
-          }}
-        >
-          <FolderOpen size={16} />
-          <span>{status?.vault?.name || "选择知识库"}</span>
-          <ChevronDown size={13} />
-        </button>
-        {status?.vault?.scopePath && (
-          <p className="vault-scope" title={status.vault.scope}>
-            子目录 · {status.vault.scopePath}
-          </p>
-        )}
-        {status?.vault && !status.vault.scopePath && (
-          <label className="note-scope">
-            <span>笔记范围</span>
-            <select
-              aria-label="笔记范围"
-              title={`专属位置：${MANAGED}`}
-              value={scope}
-              onChange={(event) => {
-                const next = event.target.value as "workbench" | "vault";
+            className="vault-switch"
+            disabled={!status?.capabilities?.chooseVault}
+            title={
+              status?.capabilities?.chooseVault
+                ? `选择知识库或子文件夹${status?.vault ? `\n所属知识库：${status.vault.root}\n当前目录：${status.vault.scope || status.vault.root}` : ""}`
+                : "此浏览器服务已固定知识库，请在桌面应用选库"
+            }
+            onClick={() => {
+              if (window.workbench)
                 void flushAll()
-                  .then(async () => {
-                    if (!(await navigate("all"))) return;
-                    setActive("");
-                    setQuery("");
-                    setResults(null);
-                    setScope(next);
-                    selectWorkspace("");
-                  })
-                  .catch((error) => notify(error.message, true));
-              }}
-            >
-              <option value="workbench">我的知识库</option>
-              <option value="vault">整个 Obsidian 仓库</option>
-            </select>
-            <small title={`${status.vault.root}/${MANAGED}`}>
-              专属位置：{MANAGED}
-            </small>
-          </label>
-        )}
-        {status?.vault && (
-          <div
-            className="folder-workspace"
-            onContextMenu={(event) => {
-              if (openFolderMenu(activeWorkspace, event.clientX, event.clientY))
-                event.preventDefault();
+                  .then(() => window.workbench!.chooseVault())
+                  .catch((e) => notify(e.message, true));
+              else notify("切换知识库请使用桌面应用。");
             }}
           >
-            <label className="note-scope">
-              <span>文件夹工作区</span>
+            <span className="brand-z-badge" aria-hidden="true">
+              Z
+            </span>
+            <span>{status?.vault?.name || "选择知识库"}</span>
+            <ChevronDown size={12} />
+          </button>
+          <div className="sidebar-topbar-actions">
+            <button
+              type="button"
+              className="icon small"
+              aria-label="全局检索与命令"
+              title={`快速搜索知识点或命令 (${primaryModifier} K)`}
+              onClick={() => setPaletteOpen(true)}
+              disabled={!status?.vault}
+            >
+              <Search size={14} />
+            </button>
+            <button
+              type="button"
+              className="icon small sidebar-new-btn"
+              aria-label="写一篇笔记"
+              title={`写一篇笔记 (${primaryModifier} N)`}
+              onClick={() => startCreate()}
+              disabled={!status?.vault}
+            >
+              <Plus size={15} />
+            </button>
+          </div>
+        </div>
+        <div className="sidebar-nav-wrap">
+          <nav aria-label="工作台导航" className="sidebar-seg-nav">
+            {sections.map((s) => (
+              <button
+                key={s.key}
+                className={view === s.key ? "active" : ""}
+                onClick={async () => {
+                  if (await navigate(s.key as View)) setQuery("");
+                }}
+              >
+                <span>{s.label}</span>
+                {s.count > 0 && <small>{s.count}</small>}
+              </button>
+            ))}
+          </nav>
+        </div>
+        <div className="sidebar-controls">
+          {status?.vault?.scopePath && (
+            <p className="vault-scope" title={status.vault.scope}>
+              子目录 · {status.vault.scopePath}
+            </p>
+          )}
+          {status?.vault && (
+            <div
+              className="folder-workspace"
+              onContextMenu={(event) => {
+                if (
+                  openFolderMenu(activeWorkspace, event.clientX, event.clientY)
+                )
+                  event.preventDefault();
+              }}
+            >
+              {!status.vault.scopePath && (
+                <select
+                  className="sidebar-select"
+                  aria-label="笔记范围"
+                  title={`专属位置：${status.vault.root}/${MANAGED}`}
+                  value={scope}
+                  onChange={(event) => {
+                    const next = event.target.value as "workbench" | "vault";
+                    void flushAll()
+                      .then(async () => {
+                        if (!(await navigate("all"))) return;
+                        setActive("");
+                        setQuery("");
+                        setResults(null);
+                        setScope(next);
+                        selectWorkspace("");
+                      })
+                      .catch((error) => notify(error.message, true));
+                  }}
+                >
+                  <option value="workbench">我的知识库</option>
+                  <option value="vault">整个仓库</option>
+                </select>
+              )}
               <select
+                className="sidebar-select"
+                aria-label="文件夹工作区"
+                title="切换专题文件夹工作区"
                 value={activeWorkspace}
                 onChange={(event) => void switchWorkspace(event.target.value)}
               >
@@ -1279,83 +1334,61 @@ export default function App() {
                   </option>
                 ))}
               </select>
-            </label>
-            <button
-              className="icon"
-              aria-label="新建文件夹"
-              title="新建文件夹"
-              onClick={() => setFolderCreating(true)}
-            >
-              <FolderPlus size={17} />
-            </button>
-            {activeWorkspace && (
               <button
                 type="button"
-                className="icon"
-                aria-label="文件夹操作"
-                aria-haspopup="menu"
-                title="重命名或删除当前文件夹"
-                onClick={(event) => {
-                  const bound = event.currentTarget.getBoundingClientRect();
-                  openFolderMenu(activeWorkspace, bound.left, bound.bottom);
-                }}
+                className="icon small"
+                aria-label="新建文件夹"
+                title="新建专题文件夹"
+                onClick={() => setFolderCreating(true)}
               >
-                <Ellipsis size={17} />
+                <FolderPlus size={14} />
               </button>
-            )}
-          </div>
-        )}
-        <button
-          className="new-note"
-          onClick={() => startCreate()}
-          disabled={!status?.vault}
-        >
-          <Plus size={16} />
-          写一篇笔记<kbd>{primaryModifier} N</kbd>
-        </button>
-        <label className="search-box">
-          <Search size={15} />
-          <input
-            aria-label="搜索知识库"
-            placeholder={
-              activeWorkspace
-                ? "搜索当前文件夹"
-                : status?.vault?.scopePath
-                  ? "搜索当前子目录"
-                  : scope === "workbench"
-                    ? "搜索我的知识库"
-                    : "搜索整个仓库"
-            }
-            value={query}
-            onChange={(e) => {
-              setQuery(e.target.value);
-              openGeneration.current++;
-              if (["inbox", "review"].includes(view)) navigate("all");
-            }}
-          />
-          <kbd>{primaryModifier} K</kbd>
-        </label>
-        <nav aria-label="工作台导航">
-          {sections.map((s) => (
-            <button
-              key={s.key}
-              className={view === s.key ? "active" : ""}
-              onClick={async () => {
-                if (await navigate(s.key as View)) setQuery("");
+              {activeWorkspace && (
+                <button
+                  type="button"
+                  className="icon small"
+                  aria-label="文件夹操作"
+                  aria-haspopup="menu"
+                  title="重命名或删除当前文件夹"
+                  onClick={(event) => {
+                    const bound = event.currentTarget.getBoundingClientRect();
+                    openFolderMenu(activeWorkspace, bound.left, bound.bottom);
+                  }}
+                >
+                  <Ellipsis size={14} />
+                </button>
+              )}
+            </div>
+          )}
+          <label className="search-box">
+            <Search size={13} />
+            <input
+              aria-label="搜索知识库"
+              placeholder={
+                activeWorkspace
+                  ? "筛选当前文件夹…"
+                  : status?.vault?.scopePath
+                    ? "筛选当前子目录…"
+                    : scope === "workbench"
+                      ? "筛选我的知识库…"
+                      : "筛选整个仓库…"
+              }
+              value={query}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                openGeneration.current++;
+                if (["inbox", "review"].includes(view)) navigate("all");
               }}
-            >
-              <s.icon size={17} />
-              <span>{s.label}</span>
-              <small>{s.count || ""}</small>
-            </button>
-          ))}
-        </nav>
-        <div className="sidebar-divider" />
+            />
+            <kbd>{primaryModifier}K</kbd>
+          </label>
+        </div>
         <div className="notes-heading">
-          <span>{query ? "搜索结果" : "笔记目录"}</span>
+          <span>{query ? "搜索结果" : "专题文件夹与推导树"}</span>
           <button
             className="icon small"
             aria-label="刷新知识库"
+            title="刷新知识库"
             onClick={() =>
               void api("POST", "/refresh")
                 .then(async (result) => {
@@ -1371,7 +1404,7 @@ export default function App() {
                 .catch((e) => notify(e.message, true))
             }
           >
-            <RefreshCw size={13} />
+            <RefreshCw size={12} />
           </button>
         </div>
         <div className="note-list">
@@ -1408,9 +1441,11 @@ export default function App() {
         <footer className="sidebar-footer">
           <div>
             <i className={status?.vault ? "connected" : ""} />
-            <span>{status?.vault ? "文件保存在知识库" : "尚未打开知识库"}</span>
+            <span>
+              {status?.vault ? "Obsidian 同步就绪" : "尚未打开知识库"}
+            </span>
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: "4px" }}>
+          <div className="sidebar-footer-actions">
             {status?.vault && (
               <button
                 type="button"
@@ -1431,71 +1466,297 @@ export default function App() {
               </button>
             )}
             <button
-              className="icon"
+              className="icon small"
               aria-label="设置"
+              title="设置"
               onClick={() => setSettings(true)}
               disabled={!status?.vault}
             >
-              <Settings2 size={17} />
+              <Settings2 size={15} />
             </button>
           </div>
         </footer>
         {sidebar.separator}
       </aside>
       <main className="main-workspace">
-        <header className="app-header">
-          <button
-            className="icon sidebar-toggle"
-            aria-label={sidebar.collapsed ? "展开导航侧栏" : "收起导航侧栏"}
-            title={sidebar.collapsed ? "展开导航侧栏" : "收起导航侧栏"}
-            aria-expanded={!sidebar.collapsed}
-            aria-controls="navigation-sidebar"
-            onClick={sidebar.toggle}
-          >
-            {sidebar.collapsed ? (
-              <PanelLeftOpen size={18} />
+        <header className="app-header unified-topbar">
+          <div className="topbar-left">
+            <button
+              className="icon small sidebar-toggle"
+              aria-label={sidebar.collapsed ? "展开导航侧栏" : "收起导航侧栏"}
+              title={sidebar.collapsed ? "展开导航侧栏" : "收起导航侧栏"}
+              aria-expanded={!sidebar.collapsed}
+              aria-controls="navigation-sidebar"
+              onClick={sidebar.toggle}
+            >
+              {sidebar.collapsed ? (
+                <PanelLeftOpen size={16} />
+              ) : (
+                <PanelLeftClose size={16} />
+              )}
+            </button>
+            {status?.vault && !["inbox", "review"].includes(view) ? (
+              <div className="tab-strip">
+                {visibleTabs.map((p) => (
+                  <div key={p} className={active === p ? "active" : ""}>
+                    <button
+                      onClick={() => {
+                        openGeneration.current++;
+                        setActive(p);
+                      }}
+                    >
+                      <FileText size={12} />
+                      <span>{tabs.current[p]?.note.title}</span>
+                      {tabs.current[p]?.dirty && <b>•</b>}
+                    </button>
+                    <button
+                      className="tab-close"
+                      aria-label={`关闭 ${tabs.current[p]?.note.title}`}
+                      onClick={() => void closeTab(p)}
+                    >
+                      <X size={11} />
+                    </button>
+                  </div>
+                ))}
+                <button
+                  className="icon small"
+                  aria-label="新建笔记"
+                  title="新建笔记"
+                  onClick={() => startCreate()}
+                >
+                  <Plus size={14} />
+                </button>
+              </div>
             ) : (
-              <PanelLeftClose size={18} />
+              <div className="breadcrumbs">
+                <span>知识工作台</span>
+                <span>/</span>
+                <strong>
+                  {view === "inbox"
+                    ? "收集箱"
+                    : view === "review"
+                      ? "草稿审核"
+                      : "欢迎使用"}
+                </strong>
+              </div>
             )}
-          </button>
-          <div className="breadcrumbs">
-            <span>我的学习空间</span>
-            <span>/</span>
-            <strong>
-              {view === "inbox"
-                ? "收集箱"
-                : view === "review"
-                  ? "草稿审核"
-                  : t?.note.title || "开始记录"}
-            </strong>
           </div>
-          <div className="header-meta">
+          <div className="topbar-actions">
             {status?.vault && (
               <button
                 type="button"
-                className="secondary"
-                style={{ padding: "4px 9px", fontSize: "12px" }}
+                className="topbar-btn outline"
                 onClick={() => setPaletteOpen(true)}
                 title={`全局知识检索与命令 (${primaryModifier} K)`}
               >
                 <Search size={13} />
-                速查 <kbd>{primaryModifier}K</kbd>
+                <span>速查</span>
+                <kbd>{primaryModifier}K</kbd>
               </button>
             )}
             {t && !["inbox", "review"].includes(view) && (
-              <button
-                className="icon"
-                aria-label="切换信息侧栏"
-                onClick={() => {
-                  setRight((v) => {
-                    const next = !v;
-                    if (next) setSplitPath("");
-                    return next;
-                  });
-                }}
-              >
-                <PanelRightClose size={17} />
-              </button>
+              <>
+                <button
+                  type="button"
+                  className={`topbar-btn${splitPath ? " active" : ""}`}
+                  title={
+                    splitPath
+                      ? "关闭右侧分屏对照"
+                      : "并排对照推导子笔记或关联笔记"
+                  }
+                  onClick={handleQuickSplit}
+                >
+                  <Columns2 size={13} />
+                  <span>分屏</span>
+                </button>
+                <button
+                  type="button"
+                  className={`topbar-btn${source ? " active" : ""}`}
+                  onClick={() => setSource((s) => !s)}
+                  aria-pressed={source}
+                  title="切换即时渲染 / Markdown 源码"
+                >
+                  <Code2 size={13} />
+                  <span>{source ? "源码" : "即时渲染"}</span>
+                </button>
+                {status?.capabilities?.noteOptimization &&
+                  t.note.owner !== "paperdesk" && (
+                    <button
+                      type="button"
+                      className="topbar-btn ai-accent"
+                      title="交给 AI 结合关联笔记优化当前笔记（自动识别正文批注与推导请求）"
+                      onClick={() => setOptimizing(t.note)}
+                    >
+                      <Sparkles size={13} />
+                      <span>AI 优化</span>
+                    </button>
+                  )}
+                <div className="topbar-tools-wrap" ref={toolsMenuRef}>
+                  <button
+                    type="button"
+                    className={`icon small${toolsMenuOpen ? " active" : ""}`}
+                    aria-label="插入与笔记工具"
+                    aria-expanded={toolsMenuOpen}
+                    aria-haspopup="menu"
+                    title="插入公式、图片、目录、格式、历史版本与移动"
+                    onClick={() => setToolsMenuOpen((v) => !v)}
+                  >
+                    <Ellipsis size={15} />
+                  </button>
+                  <input
+                    ref={imageInput}
+                    type="file"
+                    multiple
+                    accept="image/png,image/jpeg,image/webp"
+                    hidden
+                    onChange={(e) => {
+                      const files = [...(e.target.files || [])],
+                        destination = active;
+                      void insertImages(files)
+                        .then((text) => {
+                          if (activeRef.current === destination)
+                            editor.current?.insert("\n" + text + "\n");
+                          else {
+                            const tab = tabs.current[destination];
+                            if (tab)
+                              change(
+                                destination,
+                                tab.content + "\n" + text + "\n",
+                              );
+                          }
+                        })
+                        .catch(() => {});
+                      e.target.value = "";
+                    }}
+                  />
+                  {toolsMenuOpen && (
+                    <div
+                      className="topbar-tools-menu"
+                      role="menu"
+                      aria-label="插入与笔记工具"
+                    >
+                      <div className="topbar-tools-inline">
+                        <button
+                          type="button"
+                          title="加粗"
+                          onClick={() => {
+                            editor.current?.wrap("**", "**");
+                            setToolsMenuOpen(false);
+                          }}
+                        >
+                          <Bold size={14} />
+                        </button>
+                        <button
+                          type="button"
+                          title="斜体"
+                          onClick={() => {
+                            editor.current?.wrap("*", "*");
+                            setToolsMenuOpen(false);
+                          }}
+                        >
+                          <Italic size={14} />
+                        </button>
+                        <NoteColorMenu
+                          onSelect={(color) => {
+                            if (!editor.current?.setTextColor(color))
+                              notify("请选中要设置颜色的正文。", true);
+                            setToolsMenuOpen(false);
+                          }}
+                        />
+                        <button
+                          type="button"
+                          title="插入笔记双链"
+                          onClick={() => {
+                            editor.current?.wrap("[[", "]]");
+                            setToolsMenuOpen(false);
+                          }}
+                        >
+                          <Link2 size={14} />
+                        </button>
+                      </div>
+                      <hr />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          editor.current?.insert(
+                            "\n$$\n\\frac{g_m}{I_D}\n$$\n",
+                          );
+                          setToolsMenuOpen(false);
+                        }}
+                      >
+                        <Sigma size={14} />
+                        <span>插入块级公式 ($$)</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setToolsMenuOpen(false);
+                          imageInput.current?.click();
+                        }}
+                      >
+                        <ImagePlus size={14} />
+                        <span>插入本地图片</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          const existing = t.content.match(
+                            /^[ \t]*\[TOC\][ \t]*$/m,
+                          );
+                          if (existing?.index !== undefined)
+                            editor.current?.goTo(existing.index);
+                          else editor.current?.wrap("\n\n[TOC]\n\n", "");
+                          setToolsMenuOpen(false);
+                        }}
+                      >
+                        <ListTree size={14} />
+                        <span>插入笔记目录 ([TOC])</span>
+                      </button>
+                      <hr />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setToolsMenuOpen(false);
+                          void showHistory();
+                        }}
+                      >
+                        <History size={14} />
+                        <span>历史版本快照</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={t.note.owner === "paperdesk"}
+                        onClick={() => {
+                          setToolsMenuOpen(false);
+                          startMove(t.note);
+                        }}
+                      >
+                        <MoveRight size={14} />
+                        <span>重命名或移动笔记</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+                <button
+                  className={`icon small${right && !splitPath ? " active" : ""}`}
+                  aria-label="切换信息侧栏"
+                  title="切换右侧知识脉络面板"
+                  onClick={() => {
+                    setRight((v) => {
+                      const next = !v;
+                      if (next) setSplitPath("");
+                      return next;
+                    });
+                  }}
+                >
+                  <PanelRightClose size={16} />
+                </button>
+              </>
             )}
           </div>
         </header>
@@ -1568,42 +1829,6 @@ export default function App() {
           />
         ) : (
           <>
-            <div className="tab-strip">
-              {tabOrder
-                .filter(
-                  (p) =>
-                    effectiveScope === "vault" ||
-                    p.startsWith(`${folders.root}/`),
-                )
-                .map((p) => (
-                  <div key={p} className={active === p ? "active" : ""}>
-                    <button
-                      onClick={() => {
-                        openGeneration.current++;
-                        setActive(p);
-                      }}
-                    >
-                      <FileText size={13} />
-                      <span>{tabs.current[p]?.note.title}</span>
-                      {tabs.current[p]?.dirty && <b>•</b>}
-                    </button>
-                    <button
-                      className="tab-close"
-                      aria-label={`关闭 ${tabs.current[p]?.note.title}`}
-                      onClick={() => void closeTab(p)}
-                    >
-                      <X size={12} />
-                    </button>
-                  </div>
-                ))}
-              <button
-                className="icon"
-                aria-label="新建笔记"
-                onClick={() => startCreate()}
-              >
-                <Plus size={15} />
-              </button>
-            </div>
             {!t ? (
               <div className="start-page">
                 <span className="eyebrow">YOUR THINKING, IN PROGRESS</span>
@@ -1639,132 +1864,6 @@ export default function App() {
             ) : (
               <div className="writing-layout">
                 <section className="writing-main">
-                  <div className="editor-toolbar">
-                    <div>
-                      <button
-                        title="加粗"
-                        onClick={() => editor.current?.wrap("**", "**")}
-                      >
-                        <Bold size={15} />
-                      </button>
-                      <button
-                        title="斜体"
-                        onClick={() => editor.current?.wrap("*", "*")}
-                      >
-                        <Italic size={15} />
-                      </button>
-                      <NoteColorMenu
-                        onSelect={(color) => {
-                          if (!editor.current?.setTextColor(color))
-                            notify("请选中要设置颜色的正文。", true);
-                        }}
-                      />
-                      <span className="toolbar-separator" />
-                      <button
-                        title="插入公式"
-                        onClick={() =>
-                          editor.current?.insert("\n$$\n\\frac{g_m}{I_D}\n$$\n")
-                        }
-                      >
-                        <Sigma size={16} />
-                      </button>
-                      <button
-                        title="插入图片"
-                        onClick={() => imageInput.current?.click()}
-                      >
-                        <ImagePlus size={16} />
-                      </button>
-                      <button
-                        title="插入笔记链接"
-                        onClick={() => editor.current?.wrap("[[", "]]")}
-                      >
-                        <Link2 size={15} />
-                      </button>
-                      <button
-                        title="插入笔记目录"
-                        onClick={() => {
-                          const existing = t.content.match(
-                            /^[ \t]*\[TOC\][ \t]*$/m,
-                          );
-                          if (existing?.index !== undefined)
-                            editor.current?.goTo(existing.index);
-                          else editor.current?.wrap("\n\n[TOC]\n\n", "");
-                        }}
-                      >
-                        <ListTree size={15} />
-                      </button>
-                      <input
-                        ref={imageInput}
-                        type="file"
-                        multiple
-                        accept="image/png,image/jpeg,image/webp"
-                        hidden
-                        onChange={(e) => {
-                          const files = [...(e.target.files || [])],
-                            destination = active;
-                          void insertImages(files)
-                            .then((text) => {
-                              if (activeRef.current === destination)
-                                editor.current?.insert("\n" + text + "\n");
-                              else {
-                                const tab = tabs.current[destination];
-                                if (tab)
-                                  change(
-                                    destination,
-                                    tab.content + "\n" + text + "\n",
-                                  );
-                              }
-                            })
-                            .catch(() => {});
-                          e.target.value = "";
-                        }}
-                      />
-                    </div>
-                    <div>
-                      {status?.capabilities?.noteOptimization &&
-                        t.note.owner !== "paperdesk" && (
-                          <button
-                            className="toolbar-ai-btn"
-                            title="交给 AI 结合关联笔记优化当前笔记（自动识别正文批注与推导请求）"
-                            onClick={() => setOptimizing(t.note)}
-                          >
-                            <Sparkles size={14} />
-                            AI 优化
-                          </button>
-                        )}
-                      {splitPath && (
-                        <button
-                          className="mode-active"
-                          title="关闭右侧分屏对照"
-                          onClick={() => setSplitPath("")}
-                        >
-                          <Columns2 size={15} />
-                          关分屏
-                        </button>
-                      )}
-                      <button
-                        className={source ? "mode-active" : ""}
-                        onClick={() => setSource((s) => !s)}
-                        aria-pressed={source}
-                      >
-                        <Code2 size={15} />
-                        {source ? "源码" : "即时渲染"}
-                      </button>
-                      <button
-                        title="历史版本"
-                        onClick={() => void showHistory()}
-                      >
-                        <History size={16} />
-                      </button>
-                      <button
-                        title="重命名或移动笔记"
-                        onClick={() => startMove(t.note)}
-                        disabled={t.note.owner === "paperdesk"}
-                      >
-                        <MoveRight size={16} />
-                      </button>
-                    </div>
-                  </div>
                   <div className="note-meta-ribbon" aria-label="知识身份信息">
                     <span className="meta-pill">
                       {workspaceLabel(noteFolder(t.note.path), folders.root) ||
@@ -1945,41 +2044,16 @@ export default function App() {
                 )}
                 {right && !splitPath && (
                   <aside className="context-panel">
-                    <div className="context-title">
-                      <ListTree size={16} />
-                      <strong>笔记脉络</strong>
-                    </div>
-                    {relations?.outgoing?.some(
-                      (link: any) => link.kind === "interactive",
-                    ) && (
-                      <section style={{ marginBottom: "8px" }}>
-                        <h3>配套离线互动演示</h3>
-                        {relations.outgoing
-                          .filter((link: any) => link.kind === "interactive")
-                          .map((link: any, i: number) => (
-                            <button
-                              key={i}
-                              className="related-link"
-                              style={{ fontWeight: 600 }}
-                              onClick={() =>
-                                void followLink(link.to_ref, link.label)
-                              }
-                            >
-                              {link.label || link.to_ref}
-                            </button>
-                          ))}
-                      </section>
-                    )}
                     <div
-                      className="context-tabs"
+                      className="context-tabs-header"
                       role="tablist"
                       aria-label="知识上下文视图"
                     >
                       {(
                         [
                           ["outline", "脉络"],
-                          ["links", "连接与附件"],
-                          ["ai", "AI 与来源"],
+                          ["links", "连接"],
+                          ["ai", "AI·来源"],
                         ] as const
                       ).map(([key, label]) => (
                         <button
@@ -1993,188 +2067,216 @@ export default function App() {
                         </button>
                       ))}
                     </div>
-                    {contextTab === "outline" && (
-                      <>
-                        <div className="note-properties">
-                          <span>
-                            {t.note.parentPath
-                              ? "推导子笔记"
-                              : t.note.owner === "paperdesk"
-                                ? "文献阅读笔记"
-                                : "知识笔记"}
-                          </span>
-                          <span>
-                            {t.note.status === "canonical"
-                              ? "Canonical"
-                              : t.note.status === "working"
-                                ? "持续完善"
-                                : t.note.status}
-                          </span>
-                        </div>
-                        <section>
-                          <h3>目录</h3>
-                          {outline.length ? (
-                            outline.map(({ title, level, offset }) => (
+                    <div className="context-body">
+                      {relations?.outgoing?.some(
+                        (link: any) => link.kind === "interactive",
+                      ) && (
+                        <section className="interactive-companion-section">
+                          <h3>配套离线互动演示</h3>
+                          {relations.outgoing
+                            .filter((link: any) => link.kind === "interactive")
+                            .map((link: any, i: number) => (
                               <button
-                                className="outline-link"
-                                key={offset}
-                                style={{ paddingLeft: (level - 2) * 10 }}
-                                onClick={() => {
-                                  editor.current?.goTo(offset);
-                                }}
+                                key={i}
+                                className="related-link interactive-companion-btn"
+                                onClick={() =>
+                                  void followLink(link.to_ref, link.label)
+                                }
                               >
-                                {title}
+                                {link.label || link.to_ref}
                               </button>
-                            ))
-                          ) : (
-                            <p>使用二级、三级标题自动生成目录。</p>
-                          )}
+                            ))}
                         </section>
-                        {notes.some((n) => n.parentPath === t.note.path) && (
+                      )}
+                      {contextTab === "outline" && (
+                        <>
+                          <div className="note-properties">
+                            <span>
+                              {t.note.parentPath
+                                ? "推导子笔记"
+                                : t.note.owner === "paperdesk"
+                                  ? "文献阅读笔记"
+                                  : "知识笔记"}
+                            </span>
+                            <span>
+                              {t.note.status === "canonical"
+                                ? "Canonical"
+                                : t.note.status === "working"
+                                  ? "持续完善"
+                                  : t.note.status}
+                            </span>
+                          </div>
                           <section>
-                            <h3>推导子笔记</h3>
-                            {notes
-                              .filter((n) => n.parentPath === t.note.path)
-                              .map((child) => (
-                                <div key={child.path} className="note-row-wrap">
-                                  <button
-                                    className="related-link"
-                                    onClick={() => void openNote(child.path)}
-                                  >
-                                    ↳ {child.title}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="note-split-trigger"
-                                    style={{ opacity: 1 }}
-                                    onClick={() =>
-                                      void openSplitNote(child.path)
-                                    }
-                                  >
-                                    分屏
-                                  </button>
-                                </div>
-                              ))}
+                            <h3>目录</h3>
+                            {outline.length ? (
+                              outline.map(({ title, level, offset }) => (
+                                <button
+                                  className="outline-link"
+                                  key={offset}
+                                  style={{ paddingLeft: (level - 2) * 10 }}
+                                  onClick={() => {
+                                    editor.current?.goTo(offset);
+                                  }}
+                                >
+                                  {title}
+                                </button>
+                              ))
+                            ) : (
+                              <p>使用二级、三级标题自动生成目录。</p>
+                            )}
                           </section>
-                        )}
-                      </>
-                    )}
-                    {contextTab === "links" && (
-                      <>
-                        <section>
-                          <h3>相关笔记与附件</h3>
-                          {relations?.outgoing?.length ? (
-                            relations.outgoing
-                              .slice(0, 12)
-                              .map((link: any, i: number) => (
+                          {notes.some((n) => n.parentPath === t.note.path) && (
+                            <section>
+                              <h3>推导子笔记</h3>
+                              {notes
+                                .filter((n) => n.parentPath === t.note.path)
+                                .map((child) => (
+                                  <div
+                                    key={child.path}
+                                    className="note-row-wrap"
+                                  >
+                                    <button
+                                      className="related-link"
+                                      onClick={() => void openNote(child.path)}
+                                    >
+                                      ↳ {child.title}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="note-split-trigger"
+                                      style={{ opacity: 1 }}
+                                      onClick={() =>
+                                        void openSplitNote(child.path)
+                                      }
+                                    >
+                                      分屏
+                                    </button>
+                                  </div>
+                                ))}
+                            </section>
+                          )}
+                        </>
+                      )}
+                      {contextTab === "links" && (
+                        <>
+                          <section>
+                            <h3>相关笔记与附件</h3>
+                            {relations?.outgoing?.length ? (
+                              relations.outgoing
+                                .slice(0, 12)
+                                .map((link: any, i: number) => (
+                                  <button
+                                    key={i}
+                                    className="related-link"
+                                    title={
+                                      link.sha256
+                                        ? `SHA-256: ${link.sha256}`
+                                        : link.to_ref
+                                    }
+                                    onClick={() => {
+                                      if (link.kind === "asset")
+                                        setAttachment(link);
+                                      else if (link.kind === "interactive")
+                                        void followLink(
+                                          link.to_ref,
+                                          link.label,
+                                        );
+                                      else if (link.resolved)
+                                        void openNote(link.to_ref);
+                                      else {
+                                        setQuery(link.to_ref);
+                                        notify("已按链接内容查找笔记");
+                                      }
+                                    }}
+                                  >
+                                    <Link2 size={12} />
+                                    {link.label || link.to_ref}
+                                  </button>
+                                ))
+                            ) : (
+                              <p>用 [[笔记标题]] 连接已有理解。</p>
+                            )}
+                          </section>
+                          <section>
+                            <h3>被哪些笔记引用</h3>
+                            {relations?.incoming?.length ? (
+                              relations.incoming.map((link: any, i: number) => (
                                 <button
                                   key={i}
                                   className="related-link"
-                                  title={
-                                    link.sha256
-                                      ? `SHA-256: ${link.sha256}`
-                                      : link.to_ref
-                                  }
-                                  onClick={() => {
-                                    if (link.kind === "asset")
-                                      setAttachment(link);
-                                    else if (link.kind === "interactive")
-                                      void followLink(link.to_ref, link.label);
-                                    else if (link.resolved)
-                                      void openNote(link.to_ref);
-                                    else {
-                                      setQuery(link.to_ref);
-                                      notify("已按链接内容查找笔记");
-                                    }
-                                  }}
+                                  onClick={() => void openNote(link.from_path)}
                                 >
-                                  <Link2 size={12} />
-                                  {link.label || link.to_ref}
+                                  <ArrowLeft size={12} />
+                                  {notes.find((n) => n.path === link.from_path)
+                                    ?.title || link.from_path}
                                 </button>
                               ))
-                          ) : (
-                            <p>用 [[笔记标题]] 连接已有理解。</p>
-                          )}
-                        </section>
-                        <section>
-                          <h3>被哪些笔记引用</h3>
-                          {relations?.incoming?.length ? (
-                            relations.incoming.map((link: any, i: number) => (
-                              <button
-                                key={i}
-                                className="related-link"
-                                onClick={() => void openNote(link.from_path)}
-                              >
-                                <ArrowLeft size={12} />
-                                {notes.find((n) => n.path === link.from_path)
-                                  ?.title || link.from_path}
-                              </button>
-                            ))
-                          ) : (
-                            <p>新的反向连接会出现在这里。</p>
-                          )}
-                        </section>
-                      </>
-                    )}
-                    {contextTab === "ai" && (
-                      <>
-                        {status?.capabilities?.noteOptimization &&
-                          t.note.owner !== "paperdesk" && (
-                            <section>
-                              <h3>AI 协同整理</h3>
-                              <p>
-                                结合关联参考笔记回答文中批注、补全推导或拆分独立子笔记，结果先进入「待审稿」。
-                              </p>
-                              <button
-                                className="primary"
-                                style={{ width: "100%" }}
-                                onClick={() => setOptimizing(t.note)}
-                              >
-                                <Sparkles size={14} /> 交给 AI 优化此笔记
-                              </button>
-                            </section>
-                          )}
-                        {Boolean(t.note.metadata.kb_source) && (
-                          <section>
-                            <h3>材料来源</h3>
-                            <p>
-                              {(t.note.metadata.kb_source as any).paperdesk
-                                ? `${(t.note.metadata.kb_source as any).paperdesk.title} · PDF 第 ${(t.note.metadata.kb_source as any).paperdesk.page} 页`
-                                : String(
-                                    (t.note.metadata.kb_source as any).kind,
-                                  )}
-                            </p>
-                            {(t.note.metadata.kb_source as any).paperdesk && (
-                              <button
-                                className="secondary"
-                                onClick={() => {
-                                  const source = t.note.metadata
-                                    .kb_source as any;
-                                  void openResolvedExternal(
-                                    async () =>
-                                      (
-                                        await api(
-                                          "GET",
-                                          `/paperdesk/source?sourceId=${encodeURIComponent(source.id)}`,
-                                        )
-                                      ).url,
-                                  ).catch((e) => notify(e.message, true));
-                                }}
-                              >
-                                回到纸间原页
-                                <ArrowUpRight size={13} />
-                              </button>
+                            ) : (
+                              <p>新的反向连接会出现在这里。</p>
                             )}
                           </section>
-                        )}
-                        <div className="context-note">
-                          <span>留一点余地，给下一次理解。</span>
-                          <p>
-                            工作中的笔记可以有疑问。确认过的来源、推导过程和适用条件，比一份看似完整的结论更有用。
-                          </p>
-                        </div>
-                      </>
-                    )}
+                        </>
+                      )}
+                      {contextTab === "ai" && (
+                        <>
+                          {status?.capabilities?.noteOptimization &&
+                            t.note.owner !== "paperdesk" && (
+                              <section>
+                                <h3>AI 协同整理</h3>
+                                <p>
+                                  结合关联参考笔记回答文中批注、补全推导或拆分独立子笔记，结果先进入「待审稿」。
+                                </p>
+                                <button
+                                  className="primary"
+                                  style={{ width: "100%" }}
+                                  onClick={() => setOptimizing(t.note)}
+                                >
+                                  <Sparkles size={14} /> 交给 AI 优化此笔记
+                                </button>
+                              </section>
+                            )}
+                          {Boolean(t.note.metadata.kb_source) && (
+                            <section>
+                              <h3>材料来源</h3>
+                              <p>
+                                {(t.note.metadata.kb_source as any).paperdesk
+                                  ? `${(t.note.metadata.kb_source as any).paperdesk.title} · PDF 第 ${(t.note.metadata.kb_source as any).paperdesk.page} 页`
+                                  : String(
+                                      (t.note.metadata.kb_source as any).kind,
+                                    )}
+                              </p>
+                              {(t.note.metadata.kb_source as any).paperdesk && (
+                                <button
+                                  className="secondary"
+                                  onClick={() => {
+                                    const source = t.note.metadata
+                                      .kb_source as any;
+                                    void openResolvedExternal(
+                                      async () =>
+                                        (
+                                          await api(
+                                            "GET",
+                                            `/paperdesk/source?sourceId=${encodeURIComponent(source.id)}`,
+                                          )
+                                        ).url,
+                                    ).catch((e) => notify(e.message, true));
+                                  }}
+                                >
+                                  回到纸间原页
+                                  <ArrowUpRight size={13} />
+                                </button>
+                              )}
+                            </section>
+                          )}
+                          <div className="context-note">
+                            <span>留一点余地，给下一次理解。</span>
+                            <p>
+                              工作中的笔记可以有疑问。确认过的来源、推导过程和适用条件，比一份看似完整的结论更有用。
+                            </p>
+                          </div>
+                        </>
+                      )}
+                    </div>
                   </aside>
                 )}
               </div>

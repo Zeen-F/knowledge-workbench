@@ -79,7 +79,8 @@ body,
   color: var(--ink);
 }
 
-.sidebar {
+.sidebar,
+.context-panel {
   background: var(--side);
   border-color: var(--line);
 }
@@ -88,12 +89,13 @@ body,
 .editor-toolbar,
 .tabs,
 .status-bar,
-.context-panel,
-.tab-strip,
-.editor-status,
-.note-meta-ribbon {
+.editor-status {
   background: var(--paper);
   border-color: var(--line);
+}
+
+.tab-strip {
+  background: transparent;
 }
 
 .modal,
@@ -102,13 +104,13 @@ body,
 .settings-result,
 .source-review,
 .proposal-editor,
-.vault-switch,
 .recent-notes > button,
 .start-actions > button,
 .split-derivation-pane,
 .command-palette-box,
 .editor-float-bar,
-.ai-guidance-card {
+.ai-guidance-card,
+.topbar-tools-menu {
   background: var(--surface);
   border-color: var(--line);
   color: var(--ink);
@@ -170,6 +172,21 @@ nav button.active,
 .proposal-tabs button[aria-pressed="true"] {
   background: var(--active-row);
   color: var(--accent);
+}
+
+.sidebar-seg-nav button {
+  color: var(--ink-2);
+}
+
+.sidebar-seg-nav button:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.sidebar-seg-nav button.active {
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
 }
 
 .muted,
@@ -392,8 +409,9 @@ a,
 }
 
 .tab-strip > div.active {
+  background: var(--surface);
   color: var(--ink);
-  border-bottom-color: var(--accent);
+  border-color: var(--line);
 }
 
 .note-list button.active span {
@@ -405,9 +423,22 @@ a,
   border-color: var(--line);
 }
 
-.new-note kbd {
-  color: var(--on-accent);
-  border-color: rgba(255, 255, 255, 0.35);
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--line-strong);
+  border-radius: 99px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--muted);
 }
 
 /* Interactive Companion Link Card inside Rendered Markdown */
@@ -443,14 +474,18 @@ a,
   border-color: var(--accent);
 }
 
-/* V2 Knowledge Identity Ribbon (Single-Line Meta Ribbon) */
+/* V2 Knowledge Identity Ribbon (Integrated Above Note Title) */
 .note-meta-ribbon {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  padding: 6px 20px;
-  border-bottom: 1px solid var(--line);
+  max-width: 960px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 12px clamp(28px, 5vw, 78px) 2px;
+  border-bottom: 0;
+  background: transparent;
   font-size: 12px;
   color: var(--muted);
 }
