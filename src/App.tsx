@@ -5,6 +5,7 @@ import {
   type LinkStyle,
 } from "../shared/note-links";
 import { noteBodyLinks } from "../shared/markdown-links";
+import { interactiveAttachmentName } from "../shared/interactive-attachments";
 import { noteOutline } from "../shared/note-outline";
 import { NoteTree } from "./NoteTree";
 import { NoteOptimization } from "./NoteOptimization";
@@ -650,6 +651,7 @@ export default function App() {
   }
   async function loadLinkPreview(href: string) {
     const { target, style } = editorLink(href);
+    if (style === "markdown" && interactiveAttachmentName(target)) return;
     const from = active;
     const { path } = await resolveEditorLink(target, style, from);
     if (path && activeRef.current === from)
@@ -657,6 +659,16 @@ export default function App() {
   }
   async function followLink(href: string, label: string) {
     const { target, style } = editorLink(href);
+    if (style === "markdown" && interactiveAttachmentName(target)) {
+      try {
+        if (!window.workbench?.openInteractive)
+          throw new Error("请在桌面版知识工作台打开互动演示");
+        await window.workbench.openInteractive(active, target);
+      } catch (error) {
+        notify((error as Error).message, true);
+      }
+      return;
+    }
     if (/^https?:/.test(target)) {
       void openExternal(target);
       return;
@@ -1529,14 +1541,17 @@ export default function App() {
                                   ? `SHA-256: ${link.sha256}`
                                   : link.to_ref
                               }
-                              onClick={() =>
-                                link.kind === "asset"
-                                  ? setAttachment(link)
-                                  : link.resolved
-                                    ? void openNote(link.to_ref)
-                                    : (setQuery(link.to_ref),
-                                      notify("已按链接内容查找笔记"))
-                              }
+                              onClick={() => {
+                                if (link.kind === "asset") setAttachment(link);
+                                else if (link.kind === "interactive")
+                                  void followLink(link.to_ref, link.label);
+                                else if (link.resolved)
+                                  void openNote(link.to_ref);
+                                else {
+                                  setQuery(link.to_ref);
+                                  notify("已按链接内容查找笔记");
+                                }
+                              }}
                             >
                               <Link2 size={12} />
                               {link.label || link.to_ref}

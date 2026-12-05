@@ -24,6 +24,10 @@ import { preparePlugin } from "./plugin-setup.mjs";
 import { resolveVaultSelection } from "./vault-selection.mjs";
 import { createCredentials } from "./credentials.mjs";
 import { createCaptureShortcuts } from "./shortcuts.mjs";
+import {
+  closeInteractivePreview,
+  openInteractivePreview,
+} from "./interactive-preview.mjs";
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const credentials = createCredentials(safeStorage);
@@ -64,6 +68,7 @@ let window,
   quitting = false,
   flushingClose = false,
   captureActive = false;
+let interactiveOpenGeneration = 0;
 const overlayMap = new Map(),
   pendingFlush = new Map();
 const runtimeFile = path.join(profileDir, "runtime.json");
@@ -113,6 +118,7 @@ ipcMain.on("workbench:flushed", (event, data) => {
   data.error ? pending.reject(new Error(data.error)) : pending.resolve();
 });
 async function stopService() {
+  closeInteractivePreview();
   if (fs.existsSync(runtimeFile)) fs.unlinkSync(runtimeFile);
   const child = worker;
   worker = undefined;
@@ -460,8 +466,22 @@ ipcMain.handle("workbench:request", async (event, input) => {
         else if (body.action === "record") data = captureShortcuts.setRecording(body.recording);
         else if (body.action === "save") data = captureShortcuts.save(body.accelerator);
         else throw new Error("快捷键操作不存在");
-      }
-      else if (route === "/external") {
+      } else if (route === "/interactive/open") {
+        const generation = ++interactiveOpenGeneration;
+        const openingService = service;
+        const { path, target } = body || {};
+        if (typeof path !== "string" || typeof target !== "string")
+          throw new Error("互动演示链接无效");
+        const { html } = await request(
+          "GET",
+          "/assets/interactive?" + new URLSearchParams({ path, target }),
+        );
+        if (
+          service === openingService &&
+          generation === interactiveOpenGeneration
+        )
+          await openInteractivePreview(window, html);
+      } else if (route === "/external") {
         const u = new URL(body.url);
         if (
           !["https:", "http:"].includes(u.protocol) ||
@@ -575,6 +595,7 @@ else {
         flushingClose = true;
         void flush()
           .then(async () => {
+            closeInteractivePreview();
             if (process.platform === "darwin" && !quitting) {
               window.hide();
               return;

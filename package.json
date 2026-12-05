@@ -19,6 +19,7 @@
     "test": "node --import tsx --test tests/*.test.ts",
     "check": "npm run lint && npm run typecheck && npm run test && npm run build",
     "test:ui": "node scripts/test-ui.mjs",
+    "test:interactive-notes": "node --import tsx --test tests/interactive-attachments.test.ts && node scripts/test-interactive-notes.mjs",
     "test:sidebar-subfolder": "node scripts/test-sidebar-subfolder.mjs",
     "desktop:pack": "npm run build && electron-builder --dir --publish never",
     "desktop:dist": "npm run build && electron-builder --publish never",

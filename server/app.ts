@@ -40,6 +40,7 @@ import {
   type CodexOptions,
 } from "../shared/codex-options.ts";
 import { paperdeskBody } from "./markdown.ts";
+import { readInteractiveAttachment } from "./interactive-attachments.ts";
 import { relatedNotes } from "./relations.ts";
 import { RecoveryStore } from "./recovery.ts";
 import {
@@ -426,6 +427,20 @@ export async function startService(options: ServiceOptions) {
     const bytes = fs.readFileSync(vault!.absolute(p));
     const { mime } = detectImage(bytes);
     res.type(mime).send(bytes);
+  });
+  app.get("/api/assets/interactive", (req, res) => {
+    if (
+      !options.desktop ||
+      !authorized(req.get("Authorization")?.replace(/^Bearer /, ""))
+    )
+      throw new AppError("请从桌面工作台打开互动演示", 403);
+    const input = z
+      .object({ path: relativePathSchema, target: z.string().max(8192) })
+      .strict()
+      .parse(req.query);
+    res.json({
+      html: readInteractiveAttachment(vault!, input.path, input.target),
+    });
   });
   const taskIdSchema = z.union([z.literal("history"), z.string().uuid()]);
   app.get("/api/collection-tasks", (_req, res) => res.json(captures!.tasks()));

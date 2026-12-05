@@ -29,6 +29,8 @@ contextBridge.exposeInMainWorld("workbench", {
   chooseVault: () => request("DESKTOP", "/vault/choose"),
   capture: (taskId) => request("DESKTOP", "/capture", {taskId}),
   openExternal: (url) => request("DESKTOP", "/external", { url }),
+  openInteractive: (path, target) =>
+    request("DESKTOP", "/interactive/open", { path, target }),
   onCollectionRequested(callback) {
     const listener = () => callback();
     ipcRenderer.on("workbench:collection-requested", listener);
