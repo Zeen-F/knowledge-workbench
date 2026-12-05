@@ -25,6 +25,8 @@ import {
   X,
 } from "lucide-react";
 import { CaptureTrash } from "./CaptureTrash";
+import { FolderOptions } from "./FolderOptions";
+import type { NoteFolders } from "../shared/note-folders";
 import { CodexConversation, type ReviewMessage } from "./CodexConversation";
 import { ReviewDivider } from "./ReviewDivider";
 import { CodexOptionsFields, CodexOptionsSummary } from "./CodexOptions";
@@ -1221,6 +1223,8 @@ export function Review({
   vaultId,
   proposals,
   jobs,
+  folders,
+  workspace,
   onOpen,
   saveTarget,
   notify,
@@ -1229,6 +1233,8 @@ export function Review({
   vaultId: string;
   proposals: Proposal[];
   jobs: Job[];
+  folders: NoteFolders;
+  workspace: string;
   onOpen: (path: string) => Promise<void>;
   saveTarget: (path: string) => Promise<void>;
 } & Common) {
@@ -1257,6 +1263,7 @@ export function Review({
   >({});
   const compareOnOpen = useRef("");
   const [childPreview, setChildPreview] = useState<ChildNoteDraft | null>(null);
+  const [destinations, setDestinations] = useState<Record<string, string>>({});
   const reviewEditor = useRef<EditorHandle>(null);
   const reviewOutline = useMemo(
     () => noteOutline(text).filter((heading) => heading.level > 1),
@@ -1270,6 +1277,8 @@ export function Review({
       proposals.find((p) => p.id === id && p.status === "pending") ||
       pending[0],
     job = jobs.find((j) => j.id === proposal?.jobId);
+  const destination =
+    (proposal && destinations[proposal.id]) || workspace || folders.root;
   const evidence = proposal ? reviewEvidence(proposal, job) : null;
   const revision = job?.snapshot.noteRevision;
   const previous = job?.snapshot.codexFollowUp?.base;
@@ -1549,6 +1558,7 @@ export function Review({
       const saved = await api("POST", `/proposals/${proposal.id}/accept`, {
         markdown: editing.current?.text,
         expectedHash: editing.current?.hash,
+        ...(proposal.action === "create" ? { folder: destination } : {}),
       });
       await refresh();
       notify("已确认并保存笔记");
@@ -1976,9 +1986,29 @@ export function Review({
                 />
               )}
               <footer>
-                <span>
-                  {proposal.supersededBy ? "上一版待审稿" : "可直接编辑后确认"}
-                </span>
+                {proposal.action === "create" && !proposal.supersededBy ? (
+                  <label className="review-destination">
+                    保存到
+                    <select
+                      value={destination}
+                      disabled={busy || lockedDraft}
+                      onChange={(event) =>
+                        setDestinations((previous) => ({
+                          ...previous,
+                          [proposal.id]: event.target.value,
+                        }))
+                      }
+                    >
+                      <FolderOptions {...folders} />
+                    </select>
+                  </label>
+                ) : (
+                  <span>
+                    {proposal.supersededBy
+                      ? "上一版待审稿"
+                      : "可直接编辑后确认"}
+                  </span>
+                )}
                 <button
                   className="secondary"
                   disabled={busy || lockedDraft}

@@ -125,6 +125,7 @@ test("native feature gate rejects old or incomplete services", () => {
         recovery: 1,
         researchProfiles: 1,
         collectionTasks: 1,
+        folderWorkspaces: 2,
       },
     }),
   );

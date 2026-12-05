@@ -254,6 +254,7 @@ export function findParentBacklink(content: string) {
   return noteBodyLinks(content).find(
     (link) =>
       link.style === "markdown" &&
+      link.imageAt === undefined &&
       content.slice(link.from - prefix.length, link.from) === prefix,
   )?.target;
 }

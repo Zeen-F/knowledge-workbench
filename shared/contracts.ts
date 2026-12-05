@@ -44,6 +44,13 @@ export const deletedNoteSchema = z.object({
   hash: hashSchema,
 });
 export type DeletedNote = z.infer<typeof deletedNoteSchema>;
+export const deletedFolderSchema = deletedNoteSchema;
+export type DeletedFolder = z.infer<typeof deletedFolderSchema>;
+export type FolderTrashPreview = {
+  path: string;
+  hash: string;
+  files: number;
+};
 export const paperdeskRefSchema = z.object({
   documentId: z.string().uuid(),
   title: z.string().max(1000),
@@ -71,6 +78,7 @@ export type SourceRef = z.infer<typeof sourceRefSchema>;
 export type NoteSummary = {
   id: string;
   path: string;
+  parentPath?: string;
   title: string;
   noteType: string;
   domain: string;

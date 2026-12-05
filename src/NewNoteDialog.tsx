@@ -1,48 +1,39 @@
 import { useState } from "react";
-import {
-  LEARNING_LOG_TEMPLATES,
-  LEARNING_LOG_TEMPLATE_IDS,
-  type LearningLogTemplateId,
-} from "../shared/learning-log-templates";
+import type { NoteFolders } from "../shared/note-folders";
+import { FolderOptions } from "./FolderOptions";
 import { Modal } from "./Panels";
 
-export type NewNoteType = "concept" | "learning-log";
-export type NewNoteInput = { title: string } & (
-  | { noteType: "concept" }
-  | { noteType: "learning-log"; learningTemplate: LearningLogTemplateId }
-);
+export type NewNoteInput = { title: string; folder?: string };
 
 export function NewNoteDialog({
-  initialType,
+  folders,
+  initialFolder,
   initialTitle = "",
   child = false,
   onCreate,
   onClose,
 }: {
-  initialType: NewNoteType;
+  folders: NoteFolders;
+  initialFolder: string;
   initialTitle?: string;
   child?: boolean;
   onCreate: (note: NewNoteInput) => Promise<void>;
   onClose: () => void;
 }) {
   const [title, setTitle] = useState(initialTitle);
-  const [type, setType] = useState(initialType);
-  const [template, setTemplate] = useState<LearningLogTemplateId>("blank");
+  const [folder, setFolder] = useState(initialFolder);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const { label, headings } = LEARNING_LOG_TEMPLATES[template];
 
   async function submit() {
     if (busy) return;
     setBusy(true);
     setError("");
-    const name = title.trim() || "未命名笔记";
     try {
-      await onCreate(
-        type === "learning-log"
-          ? { title: name, noteType: type, learningTemplate: template }
-          : { title: name, noteType: type },
-      );
+      await onCreate({
+        title: title.trim() || "未命名笔记",
+        ...(child ? {} : { folder }),
+      });
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -76,57 +67,17 @@ export function NewNoteDialog({
             placeholder="给这篇笔记起个名字"
           />
         </label>
-        <label>
-          类型
-          <select
-            value={type}
-            disabled={busy}
-            onChange={(event) => setType(event.target.value as NewNoteType)}
-          >
-            <option value="concept">主题知识卡</option>
-            <option value="learning-log">学习记录</option>
-          </select>
-        </label>
-        {type === "learning-log" && (
-          <>
-            <fieldset className="learning-template-picker" disabled={busy}>
-              <legend>学习记录模板</legend>
-              <div className="learning-template-options">
-                {LEARNING_LOG_TEMPLATE_IDS.map((id) => (
-                  <label className="learning-template-option" key={id}>
-                    <input
-                      type="radio"
-                      name="learning-template"
-                      checked={template === id}
-                      onChange={() => setTemplate(id)}
-                    />
-                    {LEARNING_LOG_TEMPLATES[id].label}
-                  </label>
-                ))}
-              </div>
-            </fieldset>
-            <div
-              className="learning-template-preview"
-              role="region"
-              aria-label="模板预览"
-              aria-live="polite"
+        {!child && (
+          <label>
+            保存到
+            <select
+              value={folder}
+              disabled={busy}
+              onChange={(event) => setFolder(event.target.value)}
             >
-              <strong>{label}</strong>
-              {headings.length > 0 ? (
-                <ul>
-                  {headings.map((heading) => (
-                    <li key={heading}>{heading}</li>
-                  ))}
-                </ul>
-              ) : (
-                <p>
-                  {child
-                    ? "从空白正文开始，可点击链接返回父笔记。"
-                    : "正文只插入笔记标题。"}
-                </p>
-              )}
-            </div>
-          </>
+              <FolderOptions {...folders} />
+            </select>
+          </label>
         )}
         {error && (
           <p role="alert" className="note-create-error">

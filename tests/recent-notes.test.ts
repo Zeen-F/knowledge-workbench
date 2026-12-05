@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { NoteSummary } from "../shared/contracts.ts";
-import { matchesNoteSection } from "../src/note-navigation.ts";
+import { isFormalNote, notesInFolder } from "../src/note-navigation.ts";
 import { RecentNotes } from "../src/RecentNotes.tsx";
 
 const note = (path: string, noteType = "concept", missing = false) =>
@@ -25,12 +25,12 @@ test("recent note total and rendered rows both exclude retained drafts, captures
     note("KnowledgeWorkbench/Inbox/Capture.md"),
     note("KnowledgeWorkbench/Cards/Missing.md", "concept", true),
   ];
-  const visible = raw.filter((n) => matchesNoteSection(n, "all"));
+  const visible = raw.filter(isFormalNote);
   const html = render(visible);
   assert.match(html, /2 篇笔记/);
   assert.equal((html.match(/<button/g) || []).length, 2);
   assert.doesNotMatch(html, /Retained|Capture|Missing/);
-  const cards = render(raw.filter((n) => matchesNoteSection(n, "concept")));
+  const cards = render(notesInFolder(raw, "KnowledgeWorkbench"));
   assert.match(cards, /1 篇笔记/);
   assert.equal((cards.match(/<button/g) || []).length, 1);
 });

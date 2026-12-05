@@ -359,7 +359,9 @@ test("synthetic API flow freezes profile on extraction and summary and leaves ou
   assert.deepEqual(proposals[0].sourceIds, [capture.id]);
   assert.ok(proposals[0].unresolved.length);
   assert.equal(
-    service.vault!.list().some((n) => n.path.includes("/Cards/")),
+    service
+      .vault!.list()
+      .some((n) => n.id === proposals[0].id && n.path !== proposals[0].path),
     false,
   );
 });

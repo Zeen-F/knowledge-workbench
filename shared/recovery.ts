@@ -32,6 +32,7 @@ export const SERVICE_FEATURES = {
   recovery: 1,
   researchProfiles: 1,
   collectionTasks: 1,
+  folderWorkspaces: 2,
 } as const;
 export function requirePanelFeatures(status: {
   features?: Record<string, number>;

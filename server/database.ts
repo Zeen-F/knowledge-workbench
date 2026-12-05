@@ -6,7 +6,7 @@ export function openDatabase(dir: string) {
   fs.mkdirSync(dir, { recursive: true });
   const db = new DatabaseSync(path.join(dir, "workbench.sqlite"));
   db.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
-    CREATE TABLE IF NOT EXISTS notes(path TEXT PRIMARY KEY, id TEXT NOT NULL, title TEXT NOT NULL, note_type TEXT, domain TEXT, status TEXT, hash TEXT NOT NULL, updated_at TEXT NOT NULL, tags TEXT NOT NULL, owner TEXT NOT NULL, missing INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS notes(path TEXT PRIMARY KEY, id TEXT NOT NULL, title TEXT NOT NULL, note_type TEXT, domain TEXT, status TEXT, hash TEXT NOT NULL, updated_at TEXT NOT NULL, tags TEXT NOT NULL, owner TEXT NOT NULL, missing INTEGER DEFAULT 0, parent_path TEXT);
     CREATE INDEX IF NOT EXISTS notes_id ON notes(id);
     CREATE TABLE IF NOT EXISTS assets(hash TEXT PRIMARY KEY,path TEXT NOT NULL,mime TEXT NOT NULL,size INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS sources(id TEXT PRIMARY KEY,path TEXT NOT NULL,ref TEXT NOT NULL,text TEXT NOT NULL,transfer_id TEXT UNIQUE);
@@ -22,6 +22,24 @@ export function openDatabase(dir: string) {
     CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
     CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(path UNINDEXED,title,body,tags,tokenize='trigram');
     PRAGMA user_version=1;`);
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    if (
+      !db
+        .prepare("PRAGMA table_info(notes)")
+        .all()
+        .some((column) => column.name === "parent_path")
+    )
+      db.exec("ALTER TABLE notes ADD COLUMN parent_path TEXT");
+    db.exec(
+      "CREATE INDEX IF NOT EXISTS notes_parent_path ON notes(parent_path)",
+    );
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    db.close();
+    throw error;
+  }
   db.prepare(
     "UPDATE jobs SET state='paused',error='上次处理被中断，已完成分项保留。' WHERE state='running'",
   ).run();

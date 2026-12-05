@@ -4,6 +4,7 @@ import YAML from "yaml";
 import { AppError } from "./files.ts";
 import { markdownLinks } from "../shared/markdown-links.ts";
 import { createNoteResolver, localLinkTarget } from "../shared/note-links.ts";
+import { renamedFolderPath } from "../shared/note-folders.ts";
 import { uncoloredHeading } from "../shared/note-outline.ts";
 export { markdownLinks } from "../shared/markdown-links.ts";
 
@@ -135,42 +136,86 @@ export function createLinkRewriter(
   from: string,
   to: string,
   paths: readonly string[],
+  folder = false,
 ) {
+  const relocated = (value: string) =>
+    folder ? renamedFolderPath(value, from, to) : value === from ? to : value;
   const resolve = createNoteResolver(paths);
-  const resolveAfter = createNoteResolver(
-    paths.map((value) => (value === from ? to : value)),
-  );
+  const resolveAfter = createNoteResolver(paths.map(relocated));
+  const encodePath = (value: string) =>
+    value
+      .split("/")
+      .map((part) =>
+        encodeURIComponent(part).replace(
+          /[!'()*]/g,
+          (ch) => "%" + ch.charCodeAt(0).toString(16),
+        ),
+      )
+      .join("/");
   return (content: string, current: string) => {
-    const isMoving = current === from;
+    const nextPath = relocated(current);
+    const isMoving = nextPath !== current;
     const patches: { from: number; to: number; text: string }[] = [];
     for (const link of markdownLinks(content)) {
       const resolved = resolve(link.target, current, link.style);
       if (link.style === "wiki") {
-        if (resolved === from)
-          patches.push({ ...link, text: to.replace(/\.md$/i, "") });
-        else if (
-          isMoving &&
-          resolved &&
-          resolveAfter(link.target, to, "wiki") !== resolved
-        )
-          patches.push({ ...link, text: resolved.replace(/\.md$/i, "") });
+        // Obsidian embeds use vault-relative attachment paths.
+        const asset =
+          folder && !resolved && link.imageAt !== undefined
+            ? localLinkTarget(
+                "/" + link.target.replace(/^\//, ""),
+                "",
+                "markdown",
+              )
+            : undefined;
+        const target = resolved ?? asset;
+        if (!target) continue;
+        const next = relocated(target);
+        const needsPatch = folder
+          ? resolved
+            ? resolveAfter(link.target, nextPath, "wiki") !== next
+            : next !== target
+          : resolved === from ||
+            (isMoving &&
+              resolveAfter(link.target, nextPath, "wiki") !== resolved);
+        if (!needsPatch) continue;
+        const text = resolved ? next.replace(/\.md$/i, "") : next;
+        if (folder && (asset || /[#\[\]]/.test(text))) {
+          const end = content.indexOf("]]", link.to);
+          const [heading, alias] = content.slice(link.to, end).split("|");
+          const label = (
+            alias ||
+            link.target.split("/").at(-1) ||
+            link.target
+          ).replace(/[\\\[\]]/g, "\\$&");
+          const fragment = heading
+            ? "#" + encodeURIComponent(heading.slice(1))
+            : "";
+          patches.push({
+            from: link.imageAt ?? link.from - 2,
+            to: end + 2,
+            text: `${link.imageAt === undefined ? "" : "!"}[${label}](/${encodePath(next)}${fragment})`,
+          });
+        } else patches.push({ ...link, text });
         continue;
       }
       const local = localLinkTarget(link.target, current, "markdown");
-      if (!local || (resolved !== from && !isMoving)) continue;
+      if (!local) continue;
       // Relative assets and even currently missing local targets must retain their
       // destination when the containing note moves. Root-relative URLs stay rooted.
-      const next = resolved === from ? to : local;
+      const target = resolved ?? local;
+      const next = folder ? relocated(target) : resolved === from ? to : local;
+      if (!isMoving && (folder ? next === target : resolved !== from)) continue;
       const raw = content.slice(link.from, link.to);
       const anchor = raw.includes("#") ? raw.slice(raw.indexOf("#")) : "";
       const relative = link.target.startsWith("/")
         ? "/" + next
-        : path.posix.relative(
-            path.posix.dirname(isMoving ? to : current),
-            next,
-          ) || path.posix.basename(next);
+        : path.posix.relative(path.posix.dirname(nextPath), next) ||
+          path.posix.basename(next);
       const text =
-        relative.split("/").map(encodeURIComponent).join("/") + anchor;
+        (folder
+          ? encodePath(relative)
+          : relative.split("/").map(encodeURIComponent).join("/")) + anchor;
       if (text !== raw) patches.push({ ...link, text });
     }
     for (const patch of patches.reverse())

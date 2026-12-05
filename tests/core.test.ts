@@ -4,8 +4,9 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { randomUUID } from "node:crypto";
+import { noteFolder } from "../shared/note-folders.ts";
 import { openDatabase } from "../server/database.ts";
-import { Vault } from "../server/vault.ts";
+import { noteHref, Vault } from "../server/vault.ts";
 import { Captures } from "../server/capture.ts";
 import { Processing } from "../server/processing.ts";
 import { atomicWrite, digest, safePath } from "../server/files.ts";
@@ -96,7 +97,10 @@ test("local Codex retries stay on the selected executor and submit only pending 
   assert.equal(apiCalls, 0);
   assert.equal(processing.proposals()[0].status, "pending");
   assert.equal(
-    vault.list().filter((note) => note.path.includes("/Journal/")).length,
+    vault
+      .list()
+      .filter((note) => note.path.startsWith("KnowledgeWorkbench/CLI 待审稿--"))
+      .length,
     0,
   );
 });
@@ -486,6 +490,8 @@ test("Codex revisions reuse a persisted thread and accept real linked child note
   assert.equal((await accept(save)).path, target.path);
   const child = vault.list().find((n) => n.title === "详细推导")!;
   assert.ok(child);
+  assert.equal(path.posix.dirname(child.path), vault.managed);
+  assert.equal(child.parentPath, target.path);
   assert.equal(vault.list().filter((n) => n.title === "详细推导").length, 1);
   const accepted = vault.read(target.path);
   assert.match(accepted.content, /\[TOC\]/);
@@ -798,6 +804,8 @@ test("child note creation keeps the parent's source and retries an interrupted l
   assert.equal(vault.list().filter((note) => note.title === title).length, 1);
 
   const { child, parent: saved, insertion } = create();
+  assert.equal(noteFolder(child.path), vault.managed);
+  assert.equal(child.parentPath, path);
   assert.equal(insertion?.offset, request.offset);
   assert.equal(
     saved.content.slice(0, request.offset),
@@ -820,6 +828,39 @@ test("child note creation keeps the parent's source and retries an interrupted l
   vault.move(path, moved, saved.hash, true);
   const [up] = markdownLinks(vault.read(child.path).body!);
   assert.equal(vault.resolveLink(up.target, child.path, up.style), moved);
+  assert.equal(
+    vault.list().find((n) => n.path === child.path)?.parentPath,
+    moved,
+  );
+});
+
+test("an older indexed child is grouped after an upgrade without rewriting its files", (t) => {
+  const { db, data, vault, vaultDir } = fixture(t);
+  const parentPath = "KnowledgeWorkbench/Journal/Video.md";
+  const childPath = "KnowledgeWorkbench/Cards/Derivation.md";
+  atomicWrite(vault.absolute(parentPath), "# Video\n");
+  atomicWrite(
+    vault.absolute(childPath),
+    "# Derivation\n\n[返回父笔记](../Journal/Video.md)\n",
+  );
+  const parent = vault.index(parentPath);
+  const child = vault.index(childPath);
+  db.exec("DROP INDEX notes_parent_path");
+  db.exec("ALTER TABLE notes DROP COLUMN parent_path");
+  db.prepare("INSERT INTO settings VALUES('link-index-version','3')").run();
+  const upgraded = openDatabase(data);
+  try {
+    const reopened = new Vault(vaultDir, data, upgraded);
+    reopened.scan();
+    assert.equal(
+      reopened.search("Derivation", "workbench")[0].parentPath,
+      parent.path,
+    );
+    assert.equal(reopened.read(child.path).content, child.content);
+    assert.equal(reopened.read(parent.path).content, parent.content);
+  } finally {
+    upgraded.close();
+  }
 });
 
 test("child note creation rejects an outdated parent or an insertion inside a code block", (t) => {
@@ -1171,6 +1212,7 @@ test("accept retry after target write failure does not create duplicate note", a
       },
       job.snapshot.inputHash,
     );
+  const folder = vault.createNoteFolder("推导工作区").path;
   const save = vault.save.bind(vault);
   const stub = t.mock.method(
     vault,
@@ -1181,7 +1223,14 @@ test("accept retry after target write failure does not create duplicate note", a
     },
   );
   await assert.rejects(
-    () => processing.accept(p.id, p.markdown, async (p, c, h) => save(p, c, h)),
+    () =>
+      processing.accept(
+        p.id,
+        p.markdown,
+        async (p, c, h) => save(p, c, h),
+        p.draftHash,
+        folder,
+      ),
     /interruption/,
   );
   stub.mock.restore();
@@ -1189,11 +1238,203 @@ test("accept retry after target write failure does not create duplicate note", a
     save(p, c, h),
   );
   assert.ok(n.path);
+  assert.equal(noteFolder(n.path), folder);
   assert.equal(
-    vault.list().filter((n) => n.path.includes("/Cards/")).length,
+    vault.list().filter((n) => n.id === p.id && n.path !== p.path).length,
     1,
   );
 });
+test("empty workspace folders support blank notes, legacy children and scoped search", (t) => {
+  const { vault } = fixture(t);
+  const folder = vault.createNoteFolder("全差分 🔍").path;
+  const nested = vault.createNoteFolder("增益推导", folder).path;
+  assert.deepEqual(
+    new Set(vault.noteFolders().folders),
+    new Set([folder, nested]),
+  );
+  assert.throws(() => vault.createNoteFolder("全差分 🔍"), /同名/);
+  assert.throws(() => vault.createNoteFolder("Cards"), /文件夹名称/);
+  assert.throws(() => vault.createNoteFolder("../外部"), /文件夹名称/);
+  assert.throws(
+    () => vault.create("外部", "note", undefined, "外部"),
+    /笔记文件夹/,
+  );
+
+  const parent = vault.create("跨导", "learning-log", undefined, nested);
+  assert.equal(parent.body?.trim(), "# 跨导");
+  assert.equal(noteFolder(parent.path), nested);
+  const child = vault.createChild("小信号增益", "note", {
+    path: parent.path,
+    offset: parent.content.length,
+    placement: "block",
+    requestId: randomUUID(),
+    expectedHash: parent.hash,
+  }).child;
+  assert.equal(noteFolder(child.path), nested);
+  const legacy = "KnowledgeWorkbench/Cards/采样电阻.md";
+  atomicWrite(
+    vault.absolute(legacy),
+    "# 采样电阻\n\n[返回父笔记](" + noteHref(legacy, parent.path) + ")\n",
+  );
+  vault.index(legacy);
+  vault.create("采样电阻");
+  assert.deepEqual(
+    vault.search("采样电阻", "workbench", folder).map((n) => n.path),
+    [legacy],
+  );
+  assert.deepEqual(
+    new Set(vault.search("", "workbench", folder).map((n) => n.path)),
+    new Set([parent.path, child.path, legacy]),
+  );
+});
+test("folder rename preserves nested notes, their history, and links to notes and attachments", (t) => {
+  const { vault } = fixture(t);
+  const folder = vault.createNoteFolder("全差分").path;
+  const nested = vault.createNoteFolder("推导", folder).path;
+  const parent = nested + "/放大器.md";
+  const child = "KnowledgeWorkbench/Children/小信号.md";
+  const external = "主题索引.md";
+  const image = nested + "/图 1.png";
+  atomicWrite(vault.absolute(image), png, true);
+  const original =
+    "# 放大器\n\n![实验图](%E5%9B%BE%201.png)\n\n[小信号](" +
+    noteHref(parent, child) +
+    ")\n";
+  atomicWrite(vault.absolute(parent), original, true);
+  atomicWrite(
+    vault.absolute(child),
+    "# 小信号\n\n[返回父笔记](" + noteHref(child, parent) + ")\n",
+    true,
+  );
+  atomicWrite(
+    vault.absolute(external),
+    "# 索引\n\n[[" +
+      parent.replace(/\.md$/, "") +
+      "|放大器]]\n\n![[" +
+      image +
+      "]]\n",
+    true,
+  );
+  vault.scan();
+  const version = vault.read(parent);
+  const edited = vault.save(parent, original + "\n新版实验记录", version.hash);
+  const target = vault.renameNoteFolder(folder, "全差分 #电路").path;
+  const movedParent = parent.replace(folder, target);
+  assert.equal(vault.read(movedParent).content, edited.content);
+  assert.equal(vault.read(child).parentPath, movedParent);
+  assert.equal(vault.history(movedParent)[0].content, original);
+  assert.deepEqual(
+    fs.readFileSync(vault.absolute(image.replace(folder, target))),
+    png,
+  );
+  assert.equal(fs.existsSync(vault.absolute(folder)), false);
+  const externalLinks = markdownLinks(vault.read(external).body!);
+  assert.equal(
+    vault.resolveLink(
+      externalLinks[0].target,
+      external,
+      externalLinks[0].style,
+    ),
+    movedParent,
+  );
+  assert.match(externalLinks[1].target, /%23/);
+  assert.equal(
+    vault.search("放大器", "workbench", target)[0].path,
+    movedParent,
+  );
+});
+
+test("folder trash checks the shown version and restores nested files without overwriting a reused path", (t) => {
+  const { vault, vaultDir } = fixture(t);
+  const folder = vault.createNoteFolder("实验").path;
+  const nested = vault.createNoteFolder("波形", folder).path;
+  const file = vault.create(
+    "共模增益",
+    "note",
+    "# 共模增益\n\n实验笔记",
+    nested,
+  );
+  const preview = vault.previewFolderTrash(folder);
+  assert.equal(preview.files, 1);
+  assert.throws(() => vault.previewFolderTrash(vault.managed), /自己创建/);
+  const attachment = nested + "/测量.png";
+  atomicWrite(vault.absolute(attachment), png);
+  assert.throws(() => vault.trashFolder(folder, preview.hash), /内容已有变化/);
+  const receipt = vault.trashFolder(
+    folder,
+    vault.previewFolderTrash(folder).hash,
+  );
+  assert.equal(fs.existsSync(vault.absolute(folder)), false);
+  assert.equal(vault.search(file.title, "workbench").length, 0);
+  assert.deepEqual(
+    fs.readFileSync(
+      path.join(
+        vaultDir,
+        ".trash",
+        "kwb-folder-" + receipt.id,
+        "folder",
+        "波形",
+        "测量.png",
+      ),
+    ),
+    png,
+  );
+  const replacement = vault.createNoteFolder("实验").path;
+  assert.throws(() => vault.restoreFolder(receipt), /同名/);
+  fs.rmdirSync(vault.absolute(replacement));
+  assert.equal(vault.restoreFolder(receipt).path, folder);
+  assert.equal(vault.read(file.path).hash, file.hash);
+  assert.equal(vault.search(file.title, "workbench")[0].path, file.path);
+});
+
+test("empty workspace names can change case and protect existing sibling directories", (t) => {
+  const { vault } = fixture(t);
+  const first = vault.createNoteFolder("Bandgap").path;
+  vault.createNoteFolder("Amplifier");
+  assert.throws(() => vault.renameNoteFolder(first, "amplifier"), /同名/);
+  const renamed = vault.renameNoteFolder(first, "bandgap").path;
+  assert.deepEqual(vault.noteFolders().folders, [
+    "KnowledgeWorkbench/Amplifier",
+    renamed,
+  ]);
+});
+
+test("a failed folder link update returns the original directory and restores completed rewrites", (t) => {
+  const { vault } = fixture(t);
+  const folder = vault.createNoteFolder("原工作区").path;
+  const note = vault.create("带隙", "note", undefined, folder);
+  const link = "[[" + note.path.replace(/\.md$/, "") + "]]\n";
+  for (const file of ["引用甲.md", "引用乙.md"])
+    atomicWrite(vault.absolute(file), link, true);
+  vault.scan();
+  const rename = fs.renameSync.bind(fs);
+  let writes = 0;
+  const interrupted = t.mock.method(
+    fs,
+    "renameSync",
+    (...args: Parameters<typeof fs.renameSync>) => {
+      if (
+        ["引用甲.md", "引用乙.md"].some((file) =>
+          String(args[1]).endsWith(file),
+        ) &&
+        ++writes === 2
+      )
+        throw new Error("injected write failure");
+      return rename(...args);
+    },
+  );
+  assert.throws(
+    () => vault.renameNoteFolder(folder, "新工作区"),
+    /injected write failure/,
+  );
+  interrupted.mock.restore();
+  assert.deepEqual(vault.noteFolders().folders, [folder]);
+  assert.equal(vault.read(note.path).hash, note.hash);
+  for (const file of ["引用甲.md", "引用乙.md"])
+    assert.equal(vault.read(file).content, link);
+  assert.deepEqual(vault.recoverMoves(), []);
+});
+
 test("20 crop selections map physical pixels at multiple DPI scales and negative desktop origins", () => {
   for (let i = 0; i < 20; i++) {
     const scale = [1, 1.25, 1.5, 2][i % 4],

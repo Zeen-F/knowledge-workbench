@@ -13,10 +13,18 @@ const notes = (count: number, nested = false) =>
         title: `Note ${i}`,
       }) as NoteSummary,
   );
-const render = (values: NoteSummary[], active = "") =>
+const render = (
+  values: NoteSummary[],
+  active = "",
+  basePath = "",
+  folders: string[] = [],
+) =>
   renderToStaticMarkup(
     createElement(NoteTree, {
       notes: values,
+      basePath,
+      managedRoot: basePath,
+      folders,
       active,
       dirty: () => false,
       onOpen: () => {},
@@ -36,4 +44,58 @@ test("large nested trees lazy-mount only expanded active branches", () => {
 });
 test("small trees retain initially expanded folders", () => {
   assert.equal((render(notes(200, true)).match(/<button/g) || []).length, 200);
+});
+
+test("children in old card folders appear once below their parent note", () => {
+  const parent = {
+    path: "KnowledgeWorkbench/Journal/Parent.md",
+    title: "视频学习",
+  } as NoteSummary;
+  const child = {
+    path: "KnowledgeWorkbench/Cards/Derivation.md",
+    title: "详细推导",
+    parentPath: parent.path,
+  } as NoteSummary;
+  const nested = {
+    path: "KnowledgeWorkbench/Children/Appendix.md",
+    title: "补充说明",
+    parentPath: child.path,
+  } as NoteSummary;
+  const markup = render(
+    [child, nested, parent],
+    nested.path,
+    "KnowledgeWorkbench",
+  );
+  assert.doesNotMatch(markup, /<summary/);
+  assert.match(markup, /aria-label="视频学习的子笔记"/);
+  assert.match(markup, /aria-label="详细推导的子笔记"/);
+  assert.equal((markup.match(/Derivation\.md/g) || []).length, 1);
+  assert.match(render([child]), /详细推导/);
+});
+
+test("a child opens its parents and the user folder in a paged tree", () => {
+  const parent = {
+    path: "KnowledgeWorkbench/自选目录/Parent.md",
+    title: "视频学习",
+  } as NoteSummary;
+  const child = {
+    path: "KnowledgeWorkbench/Children/Appendix.md",
+    title: "补充说明",
+    parentPath: parent.path,
+  } as NoteSummary;
+  const markup = render(
+    [...notes(401), parent, child],
+    child.path,
+    "KnowledgeWorkbench",
+  );
+  assert.match(markup, /aria-label="视频学习的子笔记"/);
+  assert.match(markup, /title="KnowledgeWorkbench\/Children\/Appendix\.md"/);
+  assert.match(markup, /自选目录/);
+});
+
+test("an empty user folder appears in the tree", () => {
+  assert.match(
+    render([], "", "KnowledgeWorkbench", ["KnowledgeWorkbench/空目录"]),
+    /<span>空目录<\/span>/,
+  );
 });

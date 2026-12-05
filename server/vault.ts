@@ -8,12 +8,23 @@ import {
   localLinkTarget,
   PARENT_NOTE_LABEL,
 } from "../shared/note-links.ts";
+import { findParentBacklink } from "../shared/markdown-links.ts";
+import {
+  inFolder,
+  isNoteFolder,
+  noteFolder,
+  renamedFolderPath,
+  type NoteFolders,
+} from "../shared/note-folders.ts";
 import {
   MANAGED,
+  relativePathSchema,
   sourceRefSchema,
   type ChildNoteParent,
   type ChildNoteResult,
+  type DeletedFolder,
   type DeletedNote,
+  type FolderTrashPreview,
   type Note,
   type NoteSummary,
 } from "../shared/contracts.ts";
@@ -39,7 +50,15 @@ import {
 } from "./markdown.ts";
 
 type Row = Record<string, any>;
-const LINK_INDEX_VERSION = "3";
+type FolderRename = {
+  kind: "folder";
+  from: string;
+  to: string;
+  identity: string;
+  state: string;
+  updates: { path: string; before: string; after: string; backupId: string }[];
+};
+const LINK_INDEX_VERSION = "4";
 
 export function noteHref(from: string, to: string) {
   return path.posix
@@ -142,7 +161,7 @@ export class Vault {
     fs.mkdirSync(dataDir, { recursive: true });
     if (inside(this.root, fs.realpathSync(dataDir)))
       throw new AppError("应用索引必须保存在知识库之外");
-    for (const dir of ["Inbox", "Cards", "Journal", "Drafts", "Assets"])
+    for (const dir of ["Inbox", "Drafts", "Assets"])
       fs.mkdirSync(this.absolute(`${this.managed}/${dir}`), {
         recursive: true,
       });
@@ -155,6 +174,7 @@ export class Vault {
         403,
         "OUTSIDE_SCOPE",
       );
+    if (file === this.scope) return file;
     // Also reject junctions that point at another folder inside the parent vault.
     return safePath(this.scope, portable(path.relative(this.scope, file)));
   }
@@ -226,10 +246,384 @@ export class Vault {
       return ["_meta/"];
     }
   }
+  private ignoredFolder(folder: string, filters: string[]) {
+    return filters.some((filter) => {
+      const prefix = filter.replace(/\/$/, "");
+      return folder === prefix || folder.startsWith(prefix + "/");
+    });
+  }
+  noteFolders(): NoteFolders {
+    const folders: string[] = [];
+    const filters = this.ignoredPaths();
+    const walk = (folder: string) => {
+      for (const entry of fs.readdirSync(this.absolute(folder), {
+        withFileTypes: true,
+      })) {
+        const next = folder + "/" + entry.name;
+        if (
+          entry.isDirectory() &&
+          isNoteFolder(next, this.managed) &&
+          relativePathSchema.safeParse(next).success &&
+          !this.ignoredFolder(next, filters)
+        ) {
+          folders.push(next);
+          walk(next);
+        }
+      }
+    };
+    walk(this.managed);
+    return {
+      root: this.managed,
+      folders: folders.sort((a, b) => a.localeCompare(b, "zh")),
+    };
+  }
+  private existingNoteFolder(folder: string) {
+    if (
+      !isNoteFolder(folder, this.managed) ||
+      (folder !== this.managed &&
+        this.ignoredFolder(folder, this.ignoredPaths()))
+    )
+      throw new AppError("请选择知识工作台内可用的笔记文件夹");
+    const absolute = this.absolute(folder);
+    if (
+      !fs.statSync(absolute, { throwIfNoEntry: false })?.isDirectory() ||
+      fs.realpathSync(absolute) !== absolute
+    )
+      throw new AppError("笔记文件夹已移动或不可用，请刷新后重新选择。", 409);
+    return absolute;
+  }
+  private folderDestination(name: string, parent: string) {
+    this.existingNoteFolder(parent);
+    const folder = parent + "/" + name;
+    if (
+      !name ||
+      name.includes("/") ||
+      !isNoteFolder(folder, this.managed) ||
+      this.ignoredFolder(folder, this.ignoredPaths())
+    )
+      throw new AppError("请输入可用的单级文件夹名称");
+    return folder;
+  }
+  createNoteFolder(name: string, parent = this.managed) {
+    const folder = this.folderDestination(name, parent);
+    try {
+      fs.mkdirSync(this.absolute(folder));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST")
+        throw new AppError("此处已有同名文件或文件夹", 409);
+      throw error;
+    }
+    return { path: folder };
+  }
+  private userFolder(folder: string) {
+    if (folder === this.managed) throw new AppError("请选择自己创建的文件夹");
+    return this.existingNoteFolder(folder);
+  }
+  private folderIdentity(absolute: string) {
+    const stat = fs.lstatSync(absolute, { bigint: true });
+    return `${stat.dev}:${stat.ino}`;
+  }
+  private folderAt(relative: string, identity: string) {
+    const absolute = this.absolute(relative);
+    return (
+      fs
+        .readdirSync(path.dirname(absolute))
+        .includes(path.basename(absolute)) &&
+      this.folderIdentity(absolute) === identity
+    );
+  }
+  private checkFolderDestination(relative: string, source: string) {
+    const absolute = this.absolute(relative);
+    if (
+      fs
+        .readdirSync(path.dirname(absolute))
+        .some(
+          (name) =>
+            name.toLowerCase() === path.basename(absolute).toLowerCase() &&
+            path.join(path.dirname(absolute), name) !== source,
+        ) ||
+      (fs.existsSync(absolute) &&
+        this.folderIdentity(absolute) !== this.folderIdentity(source))
+    )
+      throw new AppError("此处已有同名文件或文件夹", 409);
+    return absolute;
+  }
+  private folderNotes(folder: string) {
+    const prefix = folder + "/";
+    const inUse = this.db
+      .prepare(
+        `
+      SELECT 1 FROM proposals
+      WHERE status='pending' AND instr(json_extract(body, '$.targetPath'), ?)=1
+      UNION ALL
+      SELECT 1 FROM jobs WHERE state IN ('queued','running')
+      AND (instr(json_extract(snapshot, '$.noteRevision.path'), ?)=1
+        OR EXISTS (SELECT 1 FROM json_each(snapshot, '$.references')
+                   WHERE instr(json_extract(value, '$.path'), ?)=1))
+      LIMIT 1
+    `,
+      )
+      .get(prefix, prefix, prefix);
+    if (inUse)
+      throw new AppError(
+        "此文件夹关联仍在处理或待审的修改，请先处理相应任务。",
+        409,
+      );
+    const notes = this.list().filter(
+      (n) => !n.missing && inFolder(n.path, folder),
+    );
+    if (notes.some((n) => n.owner === "paperdesk"))
+      throw new AppError("此文件夹含纸间管理的文献笔记，请在纸间管理。", 409);
+    for (const summary of notes) {
+      const note = this.read(summary.path);
+      if (note.draft && note.draft.content !== note.content)
+        throw new AppError("此文件夹有未保存的笔记草稿，请先处理。", 409);
+    }
+    return notes;
+  }
+  private copyNoteHistory(from: string, to: string) {
+    const history = path.join(this.dataDir, "history");
+    const source = path.join(history, digest(from));
+    if (!fs.existsSync(source)) return;
+    const target = path.join(history, digest(to));
+    fs.mkdirSync(target, { recursive: true });
+    for (const entry of fs.readdirSync(source, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+      try {
+        fs.linkSync(
+          path.join(source, entry.name),
+          path.join(target, entry.name),
+        );
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      }
+    }
+  }
+  private folderSnapshot(absolute: string) {
+    const entries: [string, string][] = [];
+    let files = 0;
+    const walk = (file: string) => {
+      const stat = fs.lstatSync(file, { bigint: true });
+      entries.push([
+        portable(path.relative(absolute, file)),
+        [
+          stat.dev,
+          stat.ino,
+          stat.mode,
+          stat.size,
+          stat.mtimeNs,
+          stat.ctimeNs,
+        ].join(":"),
+      ]);
+      if (stat.isDirectory()) {
+        for (const name of fs.readdirSync(file).sort())
+          walk(path.join(file, name));
+      } else files++;
+    };
+    walk(absolute);
+    return { hash: digest(JSON.stringify(entries)), files };
+  }
+  previewFolderTrash(folder: string): FolderTrashPreview {
+    return { path: folder, ...this.folderSnapshot(this.userFolder(folder)) };
+  }
+  trashFolder(folder: string, expected: string): DeletedFolder {
+    const source = this.userFolder(folder);
+    this.scan({ incremental: true });
+    this.folderNotes(folder);
+    const { hash } = this.folderSnapshot(source);
+    if (hash !== expected)
+      throw new AppError(
+        "文件夹内容已有变化，请重新核对后删除。",
+        409,
+        "VERSION_CONFLICT",
+      );
+    const id = randomUUID();
+    const receipt = { id, path: folder, hash };
+    const entry = path.join(this.noteTrashRoot(true), "kwb-folder-" + id);
+    fs.mkdirSync(entry);
+    try {
+      atomicWrite(
+        path.join(entry, "receipt.json"),
+        JSON.stringify({
+          ...receipt,
+          identity: this.folderIdentity(source),
+        }),
+        true,
+      );
+      if (this.folderSnapshot(source).hash !== expected)
+        throw new AppError(
+          "文件夹内容已有变化，请重新核对后删除。",
+          409,
+          "VERSION_CONFLICT",
+        );
+      fs.renameSync(source, path.join(entry, "folder"));
+    } catch (error) {
+      fs.rmSync(entry, { recursive: true, force: true });
+      throw error;
+    }
+    this.db
+      .prepare("UPDATE notes SET missing=1 WHERE instr(path,?)=1")
+      .run(folder + "/");
+    return receipt;
+  }
+  restoreFolder(receipt: DeletedFolder) {
+    const { id, path: folder, hash } = receipt;
+    if (folder === this.managed || !isNoteFolder(folder, this.managed))
+      throw new AppError("请选择可用的笔记文件夹");
+    this.existingNoteFolder(noteFolder(folder));
+    const target = this.absolute(folder);
+    if (fs.lstatSync(target, { throwIfNoEntry: false }))
+      throw new AppError("原位置已有同名文件或文件夹。", 409);
+    const entry = path.join(this.noteTrashRoot(), "kwb-folder-" + id);
+    if (!fs.lstatSync(entry, { throwIfNoEntry: false })?.isDirectory())
+      throw new AppError("文件夹已不在知识库回收站中。", 404);
+    const archive = safePath(entry, "folder");
+    const record = JSON.parse(readUtf8(safePath(entry, "receipt.json")));
+    if (
+      record.id !== id ||
+      record.path !== folder ||
+      record.hash !== hash ||
+      !fs.lstatSync(archive, { throwIfNoEntry: false })?.isDirectory() ||
+      this.folderIdentity(archive) !== record.identity
+    )
+      throw new AppError("回收站里的文件夹与记录不一致，请核对后恢复。", 409);
+    fs.renameSync(archive, target);
+    fs.unlinkSync(path.join(entry, "receipt.json"));
+    fs.rmdirSync(entry);
+    this.scan({ incremental: true });
+    return { path: folder };
+  }
+  renameNoteFolder(from: string, name: string) {
+    const source = this.userFolder(from);
+    const to = this.folderDestination(name, noteFolder(from));
+    if (from === to) return { path: from };
+    const target = this.checkFolderDestination(to, source);
+    const snapshot = this.folderSnapshot(source);
+    const identity = this.folderIdentity(source);
+    const updates: (FolderRename["updates"][number] & { content: string })[] =
+      [];
+    if (snapshot.files) {
+      this.scan({ incremental: true });
+      const moving = this.folderNotes(from);
+      const rewrite = createLinkRewriter(from, to, this.linkPaths(), true);
+      for (const summary of this.list()) {
+        if (summary.missing || summary.owner === "paperdesk") continue;
+        const note = this.read(summary.path);
+        const content = rewrite(note.content, note.path);
+        if (content === note.content) continue;
+        if (note.draft && note.draft.content !== note.content)
+          throw new AppError(
+            "引用此文件夹的笔记还有未保存的草稿，请先处理。",
+            409,
+          );
+        updates.push({
+          path: note.path,
+          before: note.hash,
+          after: digest(content),
+          content,
+          backupId: this.backup(
+            renamedFolderPath(note.path, from, to),
+            note.content,
+            "move",
+          ),
+        });
+      }
+      for (const note of moving)
+        this.copyNoteHistory(note.path, renamedFolderPath(note.path, from, to));
+    } else this.folderNotes(from);
+    const record: FolderRename = {
+      kind: "folder",
+      from,
+      to,
+      identity,
+      state: "pending",
+      updates: updates.map(({ content, ...entry }) => entry),
+    };
+    const journal = path.join(this.dataDir, "moves", randomUUID() + ".json");
+    atomicWrite(journal, JSON.stringify(record), true);
+    try {
+      this.checkFolderDestination(to, source);
+      if (this.folderSnapshot(source).hash !== snapshot.hash)
+        throw new AppError(
+          "文件夹在改名过程中发生变化，请重新操作。",
+          409,
+          "VERSION_CONFLICT",
+        );
+      fs.renameSync(source, target);
+      for (const entry of updates) {
+        const file = this.absolute(renamedFolderPath(entry.path, from, to));
+        if (digest(readUtf8(file)) !== entry.before)
+          throw new AppError(
+            "链接更新期间笔记发生变化，请重新操作。",
+            409,
+            "VERSION_CONFLICT",
+          );
+        atomicWrite(file, entry.content);
+      }
+      atomicWrite(journal, JSON.stringify({ ...record, state: "completed" }));
+    } catch (error) {
+      const issues = this.rollbackFolderRename(journal, record);
+      if (issues.length)
+        throw new AppError(
+          "文件夹改名中断，恢复记录已保留，请核对后重试。",
+          409,
+        );
+      throw error;
+    }
+    this.scan({ incremental: true });
+    return { path: to };
+  }
+  private rollbackFolderRename(journal: string, record: FolderRename) {
+    const { from, to, identity } = record;
+    const issues: string[] = [];
+    try {
+      if (this.folderAt(to, identity)) {
+        const source = this.absolute(to);
+        fs.renameSync(source, this.checkFolderDestination(from, source));
+      } else if (!this.folderAt(from, identity)) issues.push(from);
+    } catch {
+      issues.push(from);
+    }
+    for (const entry of record.updates) {
+      if (inFolder(entry.path, from) && issues.includes(from)) continue;
+      try {
+        const file = this.absolute(entry.path);
+        const current = digest(readUtf8(file));
+        if (current === entry.before) continue;
+        const destination = renamedFolderPath(entry.path, from, to);
+        const backup = JSON.parse(
+          fs.readFileSync(
+            path.join(
+              this.dataDir,
+              "history",
+              digest(destination),
+              entry.backupId + ".json",
+            ),
+            "utf8",
+          ),
+        );
+        if (current !== entry.after || digest(backup.content) !== entry.before)
+          issues.push(entry.path);
+        else atomicWrite(file, backup.content);
+      } catch {
+        issues.push(entry.path);
+      }
+    }
+    atomicWrite(
+      journal,
+      JSON.stringify({
+        ...record,
+        state: issues.length ? "needs-recovery" : "rolled-back",
+        issues,
+      }),
+    );
+    return issues;
+  }
   summary(row: Row): NoteSummary {
     return {
       id: row.id,
       path: row.path,
+      ...(row.parent_path ? { parentPath: row.parent_path } : {}),
       title: row.title,
       noteType: row.note_type,
       domain: row.domain,
@@ -253,9 +647,16 @@ export class Vault {
     const paperdeskId = managed
       ? path.posix.basename(relative, ".md")
       : undefined;
+    const backlink = managed ? undefined : findParentBacklink(content);
+    const parentPath = backlink
+      ? localLinkTarget(backlink, relative, "markdown")
+      : undefined;
     const result: Note = {
       id: String(metadata.kb_id || digest(relative)),
       path: relative,
+      ...(parentPath && parentPath !== relative && /\.md$/i.test(parentPath)
+        ? { parentPath }
+        : {}),
       title: noteTitle(body, metadata, relative),
       noteType: String(metadata.note_type || "note"),
       domain: String(metadata.domain || ""),
@@ -287,7 +688,7 @@ export class Vault {
     const n = this.read(relative);
     this.db
       .prepare(
-        `INSERT INTO notes(path,id,title,note_type,domain,status,hash,updated_at,tags,owner,missing) VALUES(?,?,?,?,?,?,?,?,?,?,0) ON CONFLICT(path) DO UPDATE SET id=excluded.id,title=excluded.title,note_type=excluded.note_type,domain=excluded.domain,status=excluded.status,hash=excluded.hash,updated_at=excluded.updated_at,tags=excluded.tags,owner=excluded.owner,missing=0`,
+        `INSERT INTO notes(path,id,title,note_type,domain,status,hash,updated_at,tags,owner,parent_path,missing) VALUES(?,?,?,?,?,?,?,?,?,?,?,0) ON CONFLICT(path) DO UPDATE SET id=excluded.id,title=excluded.title,note_type=excluded.note_type,domain=excluded.domain,status=excluded.status,hash=excluded.hash,updated_at=excluded.updated_at,tags=excluded.tags,owner=excluded.owner,parent_path=excluded.parent_path,missing=0`,
       )
       .run(
         n.path,
@@ -300,6 +701,7 @@ export class Vault {
         n.updatedAt,
         JSON.stringify(n.tags),
         n.owner,
+        n.parentPath ?? null,
       );
     this.clearFullText(relative);
     if (!relative.startsWith(`${this.managed}/Drafts/`)) {
@@ -521,9 +923,15 @@ export class Vault {
         .all() as Row[]
     ).map((r) => this.summary(r));
   }
-  search(query: string, scope: "workbench" | "vault" = "vault") {
+  search(
+    query: string,
+    scope: "workbench" | "vault" = "vault",
+    folder?: string,
+  ) {
     const q = query.trim().slice(0, 200);
-    if (!q)
+    if (folder && !isNoteFolder(folder, this.managed))
+      throw new AppError("请选择知识工作台内的笔记文件夹");
+    if (!q && !folder)
       return this.list().filter(
         (note) =>
           scope === "vault" ||
@@ -534,36 +942,53 @@ export class Vault {
       );
     // Apply the workspace boundary before ranking/limiting, so unrelated notes
     // cannot crowd managed notes out of the first 100 search results.
-    const scopeFilter =
-      scope === "workbench"
-        ? " AND substr(n.path,1,?)=? AND n.path NOT GLOB ? AND n.path NOT GLOB ?"
-        : "";
-    const scopeArgs =
-      scope === "workbench"
-        ? [
-            this.managed.length + 1,
-            `${this.managed}/`,
-            "*/Drafts/*",
-            "*/Inbox/*",
-          ]
-        : [];
+    const scoped = scope === "workbench" || Boolean(folder);
+    const scopeFilter = scoped
+      ? " AND instr(n.path,?)=1 AND n.path NOT GLOB '*/Drafts/*' AND n.path NOT GLOB '*/Inbox/*'"
+      : "";
+    const scopeArgs = scoped ? [this.managed + "/"] : [];
+    const family = folder
+      ? `WITH RECURSIVE family(path) AS (
+        SELECT path FROM notes WHERE missing=0 AND instr(path,?)=1
+        UNION SELECT child.path FROM notes child JOIN family ON child.parent_path=family.path WHERE child.missing=0
+      ) `
+      : "";
+    const familyArgs = folder ? [folder + "/"] : [];
+    const filter =
+      scopeFilter + (folder ? " AND n.path IN (SELECT path FROM family)" : "");
     let rows: Row[];
-    if (Array.from(q).length >= 3)
+    if (!q)
       rows = this.db
         .prepare(
-          "SELECT n.* FROM notes_fts f JOIN notes n ON n.path=f.path WHERE notes_fts MATCH ? AND n.missing=0" +
-            scopeFilter +
+          family +
+            "SELECT n.* FROM notes n WHERE n.missing=0" +
+            filter +
+            " ORDER BY n.updated_at DESC",
+        )
+        .all(...familyArgs, ...scopeArgs) as Row[];
+    else if (Array.from(q).length >= 3)
+      rows = this.db
+        .prepare(
+          family +
+            "SELECT n.* FROM notes_fts f JOIN notes n ON n.path=f.path WHERE notes_fts MATCH ? AND n.missing=0" +
+            filter +
             " ORDER BY bm25(notes_fts) LIMIT 100",
         )
-        .all('"' + q.replaceAll('"', '""') + '"', ...scopeArgs) as Row[];
+        .all(
+          ...familyArgs,
+          '"' + q.replaceAll('"', '""') + '"',
+          ...scopeArgs,
+        ) as Row[];
     else
       rows = this.db
         .prepare(
-          "SELECT n.* FROM notes_fts f JOIN notes n ON n.path=f.path WHERE (f.title LIKE ? ESCAPE '\\' OR f.body LIKE ? ESCAPE '\\' OR f.tags LIKE ? ESCAPE '\\') AND n.missing=0" +
-            scopeFilter +
+          family +
+            "SELECT n.* FROM notes_fts f JOIN notes n ON n.path=f.path WHERE (f.title LIKE ? ESCAPE '\\' OR f.body LIKE ? ESCAPE '\\' OR f.tags LIKE ? ESCAPE '\\') AND n.missing=0" +
+            filter +
             " LIMIT 100",
         )
         .all(
+          ...familyArgs,
           ...Array(3).fill("%" + q.replace(/[\\%_]/g, "\\$&") + "%"),
           ...scopeArgs,
         ) as Row[];
@@ -748,8 +1173,7 @@ export class Vault {
     }
     return saved;
   }
-  private newNotePath(title: string, noteType: string, id: string) {
-    const folder = noteType === "learning-log" ? "Journal" : "Cards";
+  private legacyNotePath(title: string, id: string, folder: string) {
     const stem = slug(title);
     const name =
       Buffer.byteLength(stem) <= 242
@@ -757,15 +1181,27 @@ export class Vault {
         : Array.from(stem).slice(0, 59).join("");
     return `${this.managed}/${folder}/${name}--${id.slice(0, 8)}.md`;
   }
+  newNotePath(title: string, suffix: string, folder = this.managed) {
+    this.existingNoteFolder(folder);
+    const characters = Array.from(slug(title));
+    const ending = `--${suffix}.md`;
+    // Leave room in the filename for atomicWrite's temporary suffix.
+    while (Buffer.byteLength(characters.join("") + ending) > 210)
+      characters.pop();
+    const relative = folder + "/" + characters.join("") + ending;
+    relativePathSchema.parse(relative);
+    return relative;
+  }
+  private childFolder(parent: string) {
+    const folder = noteFolder(parent);
+    return isNoteFolder(folder, this.managed) ? folder : this.managed;
+  }
   private newNoteContent(
     title: string,
     noteType: string,
     id: string,
     content?: string,
   ) {
-    const body =
-      content ||
-      `# ${title}\n\n${noteType === "learning-log" ? "## 本次问题\n\n\n## 过程与观察\n\n\n## 当前判断\n\n\n## 下一步与连接" : "## 核心问题与结论\n\n\n## 机制、模型或推导\n\n\n## 例子与边界\n\n\n## 尚未解决\n\n\n## 来源与连接"}\n\n`;
     return formatMarkdown(
       {
         title,
@@ -783,12 +1219,17 @@ export class Vault {
             }
           : {}),
       },
-      body,
+      content ?? `# ${title}\n\n`,
     );
   }
-  create(title: string, noteType = "concept", content?: string) {
+  create(
+    title: string,
+    noteType = "note",
+    content?: string,
+    folder = this.managed,
+  ) {
     const id = randomUUID();
-    const relative = this.newNotePath(title, noteType, id);
+    const relative = this.newNotePath(title, id.slice(0, 8), folder);
     atomicWrite(
       this.absolute(relative),
       this.newNoteContent(title, noteType, id, content),
@@ -802,7 +1243,11 @@ export class Vault {
     markdown: string,
     id: string,
   ) {
-    const relative = this.newNotePath(title, "concept", id);
+    const relative = this.newNotePath(
+      title,
+      id.slice(0, 8),
+      this.childFolder(parent),
+    );
     let body = parseMarkdown(markdown).body.trim();
     // Moving the draft into its own file keeps relative image and note links
     // pointing at the same local resources as they did in the parent.
@@ -846,7 +1291,20 @@ export class Vault {
       throw new AppError("请在纸间管理文献笔记", 409, "PAPERDESK_REQUIRED");
 
     title = title.replace(/[\r\n]+/g, " ").trim() || "未命名笔记";
-    const childPath = this.newNotePath(title, noteType, requestId);
+    const destination = this.newNotePath(
+      title,
+      requestId.slice(0, 8),
+      this.childFolder(parentPath),
+    );
+    // Interrupted requests from older versions can already have saved a child.
+    const childPath =
+      [
+        destination,
+        ...["Children", "Cards", "Journal"].map((folder) =>
+          this.legacyNotePath(title, requestId, folder),
+        ),
+      ].find((candidate) => fs.existsSync(this.absolute(candidate))) ??
+      destination;
     const childFile = this.absolute(childPath);
     const existing = fs.existsSync(childFile)
       ? this.read(childPath)
@@ -1071,7 +1529,11 @@ export class Vault {
         const journal = path.join(dir, file),
           record = JSON.parse(readUtf8(journal));
         if (["pending", "needs-recovery"].includes(record.state))
-          issues.push(...this.rollbackMove(journal, record));
+          issues.push(
+            ...(record.kind === "folder"
+              ? this.rollbackFolderRename(journal, record)
+              : this.rollbackMove(journal, record)),
+          );
       } catch {
         issues.push(file);
       }

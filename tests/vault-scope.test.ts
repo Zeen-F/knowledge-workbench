@@ -62,7 +62,8 @@ test("opening KnowledgeWorkbench selects its contents without nesting or exposin
     ["KnowledgeWorkbench/Cards/另一篇.md"],
   );
   const created = vault.create("新增笔记");
-  assert.match(created.path, /^KnowledgeWorkbench\/Cards\//);
+  assert.equal(path.posix.dirname(created.path), "KnowledgeWorkbench");
+  assert.equal(created.body?.trim(), "# 新增笔记");
   assert.equal(fs.existsSync(path.join(selected, "KnowledgeWorkbench")), false);
   assert.equal(
     fs.readFileSync(path.join(root, "Other", "外部.md"), "utf8"),
@@ -103,6 +104,8 @@ test("subfolder collection, assets, review and restart keep their paths inside t
   );
   assert.ok(captures!.image(capture.ref).length > 0);
   const job = processing!.create([capture.id], [], "codex", "仅用于路径测试");
+  const parent = vault!.createNoteFolder("模拟电路").path;
+  const folder = vault!.createNoteFolder("仿真记录", parent).path;
   const proposal = processing!.submit(
     job.id,
     randomUUID(),
@@ -110,7 +113,7 @@ test("subfolder collection, assets, review and restart keep their paths inside t
       title: "RC 草稿",
       action: "create",
       noteType: "concept",
-      markdown: "# RC\n\n合成路径测试，不是模型结论。",
+      markdown: "# RC\n\n合成路径测试。\n\n![相对附件](../Assets/probe.png)",
       sourceIds: [capture.id],
     },
     job.snapshot.inputHash,
@@ -120,9 +123,14 @@ test("subfolder collection, assets, review and restart keep their paths inside t
     proposal.markdown,
     async (p, c, h) => vault!.save(p, c, h),
     proposal.draftHash,
+    folder,
   );
   assert.ok(accepted.path);
-  assert.ok(accepted.path.startsWith("电源 研究/KnowledgeWorkbench/Cards/"));
+  assert.equal(path.posix.dirname(accepted.path), folder);
+  assert.match(
+    vault!.read(accepted.path).body!,
+    /\.\.\/\.\.\/Assets\/probe\.png/,
+  );
   assert.ok(
     vault!
       .search("RC", "workbench")

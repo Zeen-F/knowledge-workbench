@@ -10,12 +10,17 @@ import { noteOutline } from "../shared/note-outline";
 import { NoteTree } from "./NoteTree";
 import { NoteOptimization } from "./NoteOptimization";
 import { NoteColorMenu } from "./NoteColorMenu";
+import { NewNoteDialog, type NewNoteInput } from "./NewNoteDialog";
+import { NewFolderDialog } from "./NewFolderDialog";
+import { FolderOptions } from "./FolderOptions";
 import {
-  NewNoteDialog,
-  type NewNoteInput,
-  type NewNoteType,
-} from "./NewNoteDialog";
-import { matchesNoteSection } from "./note-navigation";
+  inFolder,
+  noteFolder,
+  renamedFolderPath,
+  workspaceLabel,
+  type NoteFolders,
+} from "../shared/note-folders";
+import { isFormalNote, notesInFolder } from "./note-navigation";
 import { RecentNotes } from "./RecentNotes";
 import { useSidebarLayout } from "./SidebarLayout";
 import { shelfPreview, ShelfJump, ShelfPreferences } from "./ShelfPreview";
@@ -28,11 +33,12 @@ import {
   BookOpen,
   Check,
   ChevronDown,
-  Clock3,
   Code2,
+  Ellipsis,
   FilePenLine,
   FileText,
   FolderOpen,
+  FolderPlus,
   History,
   ImagePlus,
   Inbox as InboxIcon,
@@ -45,18 +51,22 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   PanelRightClose,
+  Pencil,
   Plus,
   RefreshCw,
   Search,
   Settings2,
   Sigma,
   Sparkles,
+  Trash2,
   X,
 } from "lucide-react";
 import type {
   Capture,
   ChildNoteResult,
+  DeletedFolder,
   DeletedNote,
+  FolderTrashPreview,
   Job,
   Note,
   NoteSummary,
@@ -90,11 +100,11 @@ type MovePreview = {
   changes: { path: string; before: string; after: string }[];
 };
 type NoteCreation = {
-  type: NewNoteType;
   parent?: ChildNoteAnchor & { path: string; requestId: string };
 };
 type ResolvedLink = { path?: string | null; outside?: boolean };
-type View = "all" | "concept" | "learning-log" | "inbox" | "review";
+type View = "all" | "inbox" | "review";
+const workspaceKey = (id: string) => "kwb-folder-workspace:" + id;
 
 function editorLink(href: string): { target: string; style: LinkStyle } {
   if (href.startsWith("kb:")) {
@@ -144,6 +154,32 @@ export default function App() {
     [right, setRight] = useState(true),
     [settings, setSettings] = useState(false),
     [creation, setCreation] = useState<NoteCreation | null>(null);
+  const [folders, setFolders] = useState<NoteFolders>({
+    root: MANAGED,
+    folders: [],
+  });
+  const [folderCreating, setFolderCreating] = useState(false);
+  const [folderRenaming, setFolderRenaming] = useState("");
+  const [folderDeleting, setFolderDeleting] =
+    useState<FolderTrashPreview | null>(null);
+  const [folderActionPending, setFolderActionPending] = useState(false);
+  const folderMenu = useRef<HTMLDivElement>(null);
+  const folderMenuPath = useRef("");
+  useEffect(() => {
+    const dismiss = (event: PointerEvent) => {
+      const menu = folderMenu.current;
+      if (
+        menu?.matches(":popover-open") &&
+        !event.composedPath().includes(menu)
+      )
+        menu.hidePopover();
+    };
+    document.addEventListener("pointerdown", dismiss, true);
+    return () => document.removeEventListener("pointerdown", dismiss, true);
+  }, []);
+  const [workspace, setWorkspace] = useState("");
+  const workspaceLibrary = useRef("");
+  const activeWorkspace = folders.folders.includes(workspace) ? workspace : "";
   const resolveIndexedLink = useMemo(
     () =>
       createNoteResolver(
@@ -154,7 +190,7 @@ export default function App() {
   const [toast, setToast] = useState<{
       text: string;
       error: boolean;
-      undo?: DeletedNote;
+      undo?: () => Promise<void>;
     } | null>(null),
     [history, setHistory] = useState<any[] | null>(null),
     [historyItem, setHistoryItem] = useState<any>(null),
@@ -182,7 +218,6 @@ export default function App() {
     editor = useRef<EditorHandle>(null),
     imageInput = useRef<HTMLInputElement>(null),
     activeRef = useRef(active),
-    viewRef = useRef(view),
     statusRef = useRef(status),
     toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const openGeneration = useRef(0),
@@ -213,10 +248,9 @@ export default function App() {
     [],
   );
   activeRef.current = active;
-  viewRef.current = view;
   statusRef.current = status;
   const render = () => draw((n) => n + 1);
-  const notify = (text: string, error = false, undo?: DeletedNote) => {
+  const notify = (text: string, error = false, undo?: () => Promise<void>) => {
     setToast({ text, error, undo });
     if (toastTimer.current) clearTimeout(toastTimer.current);
     toastTimer.current = setTimeout(
@@ -262,11 +296,12 @@ export default function App() {
     statusRef.current = next;
     document.documentElement.dataset.theme = next.theme || "forest";
     if (!next.vault) return;
-    const [n, c, j, p] = await Promise.all([
+    const [n, c, j, p, f] = await Promise.all([
       api<NoteSummary[]>("GET", "/notes"),
       api<Capture[]>("GET", "/captures"),
       api<Job[]>("GET", "/jobs"),
       api<Proposal[]>("GET", "/proposals"),
+      api<NoteFolders>("GET", "/folders"),
     ]);
     if (generation !== refreshGeneration.current) return;
     setNotes((previous) =>
@@ -275,6 +310,20 @@ export default function App() {
     setCaptures(c);
     setJobs(j);
     setProposals(p);
+    setFolders((previous) =>
+      previous.root === f.root &&
+      previous.folders.join("\n") === f.folders.join("\n")
+        ? previous
+        : f,
+    );
+    if (workspaceLibrary.current !== next.vault.id) {
+      workspaceLibrary.current = next.vault.id;
+      let saved = "";
+      try {
+        saved = localStorage.getItem(workspaceKey(next.vault.id)) || "";
+      } catch {}
+      setWorkspace(f.folders.includes(saved) ? saved : "");
+    }
     for (const path of Object.keys(tabs.current)) {
       const tab = tabs.current[path],
         latest = n.find((x) => x.path === path);
@@ -365,7 +414,8 @@ export default function App() {
         else notify("已打开父笔记，正文里暂时找不到这条子笔记链接。");
       }
       setActive(path);
-      if (!path.startsWith(`${MANAGED}/`)) setScope("vault");
+      if (!path.startsWith(`${statusRef.current?.vault?.managed || MANAGED}/`))
+        setScope("vault");
       setView("all");
       setQuery("");
       setResults(null);
@@ -526,7 +576,10 @@ export default function App() {
           "/notes?q=" +
             encodeURIComponent(query) +
             "&scope=" +
-            (status?.vault?.scopePath ? "vault" : scope),
+            (status?.vault?.scopePath ? "vault" : scope) +
+            (activeWorkspace
+              ? "&folder=" + encodeURIComponent(activeWorkspace)
+              : ""),
         )
           .then((r) => {
             if (current) setResults(r);
@@ -540,7 +593,7 @@ export default function App() {
       current = false;
       clearTimeout(timer);
     };
-  }, [query, scope, status?.vault?.scopePath, notes]);
+  }, [query, scope, status?.vault?.scopePath, notes, activeWorkspace]);
   useEffect(() => {
     let current = true;
     setRelations(null);
@@ -556,19 +609,193 @@ export default function App() {
       current = false;
     };
   }, [active, notes]);
-  function startCreate(noteType?: NewNoteType) {
-    if (!statusRef.current?.vault) return;
-    setCreation({
-      type:
-        noteType ??
-        (viewRef.current === "learning-log" ? "learning-log" : "concept"),
+  function selectWorkspace(folder: string) {
+    setWorkspace(folder);
+    try {
+      localStorage.setItem(workspaceKey(statusRef.current?.vault?.id), folder);
+    } catch {}
+  }
+  async function switchWorkspace(folder: string) {
+    try {
+      await flushAll();
+      if (!(await navigate("all"))) return;
+      selectWorkspace(folder);
+      if (folder) setScope("workbench");
+      setQuery("");
+      setResults(null);
+      setActive("");
+    } catch (e) {
+      notify((e as Error).message, true);
+    }
+  }
+  async function addFolder(name: string, parent: string) {
+    const { path } = await api<{ path: string }>("POST", "/folders", {
+      name,
+      parent,
     });
+    refreshGeneration.current++;
+    setFolders((current) =>
+      current.folders.includes(path)
+        ? current
+        : {
+            ...current,
+            folders: [...current.folders, path].sort((a, b) =>
+              a.localeCompare(b, "zh"),
+            ),
+          },
+    );
+    setFolderCreating(false);
+    await switchWorkspace(path);
+  }
+  function openFolderMenu(path: string, x: number, y: number) {
+    const menu = folderMenu.current;
+    if (!menu || !folders.folders.includes(path)) return false;
+    folderMenuPath.current = path;
+    if (!menu.matches(":popover-open")) menu.showPopover();
+    menu.style.left =
+      Math.max(6, Math.min(x, window.innerWidth - menu.offsetWidth - 6)) + "px";
+    menu.style.top =
+      Math.max(6, Math.min(y, window.innerHeight - menu.offsetHeight - 6)) +
+      "px";
+    menu.querySelector("button")?.focus({ preventScroll: true });
+    return true;
+  }
+  async function chooseFolderAction(action: "rename" | "trash") {
+    folderMenu.current?.hidePopover();
+    const path = folderMenuPath.current;
+    if (action === "rename") {
+      setFolderRenaming(path);
+      return;
+    }
+    try {
+      await flushAll();
+      setFolderDeleting(
+        await api<FolderTrashPreview>(
+          "GET",
+          "/folders/trash?path=" + encodeURIComponent(path),
+        ),
+      );
+    } catch (e) {
+      notify((e as Error).message, true);
+    }
+  }
+  async function renameFolder(name: string) {
+    const from = folderRenaming;
+    await flushAll();
+    const { path: to } = await api<{ path: string }>(
+      "POST",
+      "/folders/rename",
+      { path: from, name },
+    );
+    refreshGeneration.current++;
+    openGeneration.current++;
+    const move = (value: string) => renamedFolderPath(value, from, to);
+    selectWorkspace(move(workspace));
+    setFolders((prior) => ({
+      ...prior,
+      folders: prior.folders.map(move).sort((a, b) => a.localeCompare(b, "zh")),
+    }));
+    const previousActive = activeRef.current;
+    const keys = Object.keys(tabs.current).filter((key) => inFolder(key, from));
+    const results = await Promise.allSettled(
+      keys.map(async (key) => {
+        const path = move(key);
+        const note = await api<Note>(
+          "GET",
+          "/note?path=" + encodeURIComponent(path),
+        );
+        return { key, path, note };
+      }),
+    );
+    for (const key of keys) delete tabs.current[key];
+    for (const result of results) {
+      if (result.status !== "fulfilled") continue;
+      const { path, note } = result.value;
+      tabs.current[path] = {
+        note,
+        content: note.content,
+        hash: note.hash,
+        generation: 0,
+        dirty: false,
+        status: "saved",
+      };
+    }
+    setTabOrder((order) =>
+      order.map(move).filter((path) => Boolean(tabs.current[path])),
+    );
+    if (inFolder(previousActive, from))
+      setActive(tabs.current[move(previousActive)] ? move(previousActive) : "");
+    setReferenceJump(null);
+    setResults(null);
+    setFolderRenaming("");
+    notify(
+      results.some((result) => result.status === "rejected")
+        ? "文件夹已改名，部分标签页需要从侧栏重新打开。"
+        : "文件夹已改名",
+    );
+    void refresh().catch((error) => notify(error.message, true));
+  }
+  async function trashFolder() {
+    if (!folderDeleting || folderActionPending) return;
+    const { path, hash } = folderDeleting;
+    setFolderActionPending(true);
+    try {
+      await flushAll();
+      const receipt = await api<DeletedFolder>("POST", "/folders/trash", {
+        path,
+        expectedHash: hash,
+      });
+      refreshGeneration.current++;
+      openGeneration.current++;
+      for (const key of Object.keys(tabs.current)) {
+        if (inFolder(key, path)) removeTab(key);
+      }
+      if (inFolder(workspace, path)) selectWorkspace("");
+      setFolders((prior) => ({
+        ...prior,
+        folders: prior.folders.filter((folder) => !inFolder(folder, path)),
+      }));
+      setNotes((prior) => prior.filter((note) => !inFolder(note.path, path)));
+      setResults(null);
+      setFolderDeleting(null);
+      notify("文件夹已移到知识库回收站", false, async () => {
+        setFolderActionPending(true);
+        try {
+          await api("POST", "/folders/restore", receipt);
+          await refresh();
+          selectWorkspace(receipt.path);
+          notify("文件夹已恢复");
+        } catch (e) {
+          notify((e as Error).message, true);
+        } finally {
+          setFolderActionPending(false);
+        }
+      });
+      void refresh().catch(() => {});
+    } catch (e) {
+      notify((e as Error).message, true);
+      void api<FolderTrashPreview>(
+        "GET",
+        "/folders/trash?path=" + encodeURIComponent(path),
+      )
+        .then((preview) =>
+          setFolderDeleting((current) =>
+            current?.path === path ? preview : current,
+          ),
+        )
+        .catch(() => {});
+    } finally {
+      setFolderActionPending(false);
+    }
+  }
+  function startCreate() {
+    if (!statusRef.current?.vault) return;
+    setCreation({});
   }
   function startCreateChild(path: string, anchor: ChildNoteAnchor) {
     const tab = tabs.current[path];
     if (!tab || tab.note.owner === "paperdesk") return;
     setCreation({
-      type: tab.note.noteType === "learning-log" ? "learning-log" : "concept",
       parent: { ...anchor, path, requestId: crypto.randomUUID() },
     });
   }
@@ -602,6 +829,9 @@ export default function App() {
     } else {
       note = await api<Note>("POST", "/notes", input);
       setScope("workbench");
+      selectWorkspace(
+        input.folder && input.folder !== folders.root ? input.folder : "",
+      );
     }
     setCreation(null);
     void refresh().catch((e) => notify(e.message, true));
@@ -771,7 +1001,7 @@ export default function App() {
       setNotes((prev) => prev.filter((note) => note.path !== path));
       setResults((prev) => prev?.filter((note) => note.path !== path) ?? null);
       setDeleting(null);
-      notify("笔记已移到知识库回收站", false, receipt);
+      notify("笔记已移到知识库回收站", false, () => restoreNote(receipt));
       void refresh().catch(() => {});
     } catch (error) {
       notify((error as Error).message, true);
@@ -787,7 +1017,7 @@ export default function App() {
       notify("笔记已恢复到原位置");
       void refresh().catch((e) => notify(e.message, true));
     } catch (error) {
-      notify((error as Error).message, true, receipt);
+      notify((error as Error).message, true, () => restoreNote(receipt));
     } finally {
       setNoteActionPending(false);
     }
@@ -873,7 +1103,7 @@ export default function App() {
       }
       if (activeRef.current === from) {
         setActive(note.path);
-        if (!note.path.startsWith(`${MANAGED}/`)) setScope("vault");
+        if (!note.path.startsWith(`${folders.root}/`)) setScope("vault");
       }
       setMoving(null);
       notify("笔记已移动，引用链接已更新。");
@@ -896,33 +1126,25 @@ export default function App() {
   const scopedNotes = useMemo(
     () =>
       notes.filter(
-        (n) => effectiveScope === "vault" || n.path.startsWith(`${MANAGED}/`),
+        (n) =>
+          effectiveScope === "vault" || n.path.startsWith(`${folders.root}/`),
       ),
-    [notes, effectiveScope],
+    [notes, effectiveScope, folders.root],
+  );
+  const workspaceNotes = useMemo(
+    () => notesInFolder(scopedNotes, activeWorkspace),
+    [scopedNotes, activeWorkspace],
   );
   const visible = useMemo(
-    () => (results || scopedNotes).filter((n) => matchesNoteSection(n, view)),
-    [results, scopedNotes, view],
+    () => (results ? results.filter(isFormalNote) : workspaceNotes),
+    [results, workspaceNotes],
   );
   const sections = [
     {
       key: "all",
       label: "全部笔记",
       icon: BookOpen,
-      count: scopedNotes.filter((n) => matchesNoteSection(n, "all")).length,
-    },
-    {
-      key: "concept",
-      label: "知识卡",
-      icon: FilePenLine,
-      count: scopedNotes.filter((n) => matchesNoteSection(n, "concept")).length,
-    },
-    {
-      key: "learning-log",
-      label: "学习记录",
-      icon: Clock3,
-      count: scopedNotes.filter((n) => matchesNoteSection(n, "learning-log"))
-        .length,
+      count: workspaceNotes.length,
     },
     { key: "inbox", label: "收集箱", icon: InboxIcon, count: captures.length },
     { key: "review", label: "待审稿", icon: Sparkles, count: pending },
@@ -947,13 +1169,11 @@ export default function App() {
           {shelfPreview && (
             <ShelfJump
               noun="笔记"
-              items={scopedNotes
-                .filter((note) => matchesNoteSection(note, "all"))
-                .map((note) => ({
-                  id: note.path,
-                  title: note.title,
-                  detail: note.path,
-                }))}
+              items={workspaceNotes.map((note) => ({
+                id: note.path,
+                title: note.title,
+                detail: note.path,
+              }))}
               onOpen={openNote}
             />
           )}
@@ -999,6 +1219,7 @@ export default function App() {
                     setQuery("");
                     setResults(null);
                     setScope(next);
+                    selectWorkspace("");
                   })
                   .catch((error) => notify(error.message, true));
               }}
@@ -1010,6 +1231,53 @@ export default function App() {
               专属位置：{MANAGED}
             </small>
           </label>
+        )}
+        {status?.vault && (
+          <div
+            className="folder-workspace"
+            onContextMenu={(event) => {
+              if (openFolderMenu(activeWorkspace, event.clientX, event.clientY))
+                event.preventDefault();
+            }}
+          >
+            <label className="note-scope">
+              <span>文件夹工作区</span>
+              <select
+                value={activeWorkspace}
+                onChange={(event) => void switchWorkspace(event.target.value)}
+              >
+                <option value="">全部文件夹</option>
+                {folders.folders.map((folder) => (
+                  <option key={folder} value={folder}>
+                    {workspaceLabel(folder, folders.root)}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button
+              className="icon"
+              aria-label="新建文件夹"
+              title="新建文件夹"
+              onClick={() => setFolderCreating(true)}
+            >
+              <FolderPlus size={17} />
+            </button>
+            {activeWorkspace && (
+              <button
+                type="button"
+                className="icon"
+                aria-label="文件夹操作"
+                aria-haspopup="menu"
+                title="重命名或删除当前文件夹"
+                onClick={(event) => {
+                  const bound = event.currentTarget.getBoundingClientRect();
+                  openFolderMenu(activeWorkspace, bound.left, bound.bottom);
+                }}
+              >
+                <Ellipsis size={17} />
+              </button>
+            )}
+          </div>
         )}
         <button
           className="new-note"
@@ -1024,11 +1292,13 @@ export default function App() {
           <input
             aria-label="搜索知识库"
             placeholder={
-              status?.vault?.scopePath
-                ? "搜索当前子目录"
-                : scope === "workbench"
-                  ? "搜索我的知识库"
-                  : "搜索整个仓库"
+              activeWorkspace
+                ? "搜索当前文件夹"
+                : status?.vault?.scopePath
+                  ? "搜索当前子目录"
+                  : scope === "workbench"
+                    ? "搜索我的知识库"
+                    : "搜索整个仓库"
             }
             value={query}
             onChange={(e) => {
@@ -1039,7 +1309,7 @@ export default function App() {
           />
           <kbd>{shelfPreview ? `${primaryModifier} K` : "⌕"}</kbd>
         </label>
-        <nav aria-label="工作区分类">
+        <nav aria-label="工作台导航">
           {sections.map((s) => (
             <button
               key={s.key}
@@ -1056,15 +1326,7 @@ export default function App() {
         </nav>
         <div className="sidebar-divider" />
         <div className="notes-heading">
-          <span>
-            {query
-              ? "搜索结果"
-              : view === "concept"
-                ? "主题知识卡"
-                : view === "learning-log"
-                  ? "学习记录"
-                  : "笔记目录"}
-          </span>
+          <span>{query ? "搜索结果" : "笔记目录"}</span>
           <button
             className="icon small"
             aria-label="刷新知识库"
@@ -1090,12 +1352,17 @@ export default function App() {
           <NoteTree
             notes={visible}
             basePath={
-              status?.vault?.scopePath || (scope === "workbench" ? MANAGED : "")
+              activeWorkspace ||
+              status?.vault?.scopePath ||
+              (scope === "workbench" ? folders.root : "")
             }
+            managedRoot={folders.root}
+            folders={query ? [] : folders.folders}
             active={["inbox", "review"].includes(view) ? "" : active}
             dirty={(p) => Boolean(tabs.current[p]?.dirty)}
             canOptimize={Boolean(status?.capabilities?.noteOptimization)}
             onOpen={(p) => void openNote(p)}
+            onFolderMenu={openFolderMenu}
             onAction={(action, note) => {
               if (action === "title") setTitleEdit({ note, value: note.title });
               else if (action === "move") startMove(note);
@@ -1228,6 +1495,8 @@ export default function App() {
             vaultId={status.vault.id}
             proposals={proposals}
             jobs={jobs}
+            folders={folders}
+            workspace={activeWorkspace}
             onOpen={openNote}
             saveTarget={flushNoteAction}
             refresh={refresh}
@@ -1239,7 +1508,8 @@ export default function App() {
               {tabOrder
                 .filter(
                   (p) =>
-                    effectiveScope === "vault" || p.startsWith(`${MANAGED}/`),
+                    effectiveScope === "vault" ||
+                    p.startsWith(`${folders.root}/`),
                 )
                 .map((p) => (
                   <div key={p} className={active === p ? "active" : ""}>
@@ -1275,14 +1545,16 @@ export default function App() {
                 <span className="eyebrow">YOUR THINKING, IN PROGRESS</span>
                 <h1>今天，想弄清什么？</h1>
                 <p>
-                  {status?.vault?.scopePath
-                    ? `正在浏览 ${status.vault.scopePath}，新记录保存在当前子目录内。`
-                    : scope === "workbench"
-                      ? `这里是你的专属学习空间，笔记保存在 Obsidian 的 ${MANAGED} 文件夹。`
-                      : "正在浏览整个 Obsidian 仓库，也可以切回“我的知识库”专注记录。"}
+                  {activeWorkspace
+                    ? `正在浏览 ${workspaceLabel(activeWorkspace, folders.root)}。`
+                    : status?.vault?.scopePath
+                      ? `正在浏览 ${status.vault.scopePath}，新记录保存在当前子目录内。`
+                      : scope === "workbench"
+                        ? `这里是你的专属学习空间，笔记保存在 Obsidian 的 ${MANAGED} 文件夹。`
+                        : "正在浏览整个 Obsidian 仓库，也可以切回“我的知识库”专注记录。"}
                 </p>
                 <div className="start-actions">
-                  <button onClick={() => startCreate("concept")}>
+                  <button onClick={() => startCreate()}>
                     <FilePenLine size={25} strokeWidth={1.4} />
                     <strong>写一篇知识笔记</strong>
                     <span>把理解和条件写清楚</span>
@@ -1496,13 +1768,11 @@ export default function App() {
                     </div>
                     <div className="note-properties">
                       <span>
-                        {t.note.noteType === "concept"
-                          ? "主题知识卡"
-                          : t.note.noteType === "learning-log"
-                            ? "学习记录"
-                            : t.note.owner === "paperdesk"
-                              ? "文献阅读笔记"
-                              : "笔记"}
+                        {t.note.parentPath
+                          ? "子笔记"
+                          : t.note.owner === "paperdesk"
+                            ? "文献阅读笔记"
+                            : "笔记"}
                       </span>
                       <span>
                         {t.note.status === "canonical"
@@ -1640,10 +1910,8 @@ export default function App() {
           {toast.undo && (
             <button
               className="secondary"
-              disabled={noteActionPending}
-              onClick={() => {
-                if (toast.undo) void restoreNote(toast.undo);
-              }}
+              disabled={noteActionPending || folderActionPending}
+              onClick={() => void toast.undo?.()}
             >
               撤销删除
             </button>
@@ -1679,12 +1947,89 @@ export default function App() {
       )}
       {creation && (
         <NewNoteDialog
-          initialType={creation.type}
+          folders={folders}
+          initialFolder={activeWorkspace || folders.root}
           initialTitle={creation.parent?.title}
           child={Boolean(creation.parent)}
           onCreate={addNote}
           onClose={() => setCreation(null)}
         />
+      )}
+      <div
+        ref={folderMenu}
+        popover="manual"
+        className="note-context-menu"
+        role="menu"
+        aria-label="文件夹操作"
+        onKeyDown={(event) => {
+          if (event.key === "Escape" || event.key === "Tab")
+            event.currentTarget.hidePopover();
+          if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+            event.preventDefault();
+            const buttons = [...event.currentTarget.querySelectorAll("button")];
+            buttons
+              .find((button) => button !== document.activeElement)
+              ?.focus();
+          }
+        }}
+      >
+        <button
+          role="menuitem"
+          onClick={() => void chooseFolderAction("rename")}
+        >
+          <Pencil size={15} /> 重命名文件夹
+        </button>
+        <hr />
+        <button
+          role="menuitem"
+          className="note-delete-action"
+          onClick={() => void chooseFolderAction("trash")}
+        >
+          <Trash2 size={15} /> 删除文件夹
+        </button>
+      </div>
+      {(folderCreating || folderRenaming) && (
+        <NewFolderDialog
+          key={folderRenaming}
+          folders={folders}
+          initialParent={activeWorkspace || folders.root}
+          renaming={folderRenaming}
+          onSubmit={folderRenaming ? renameFolder : addFolder}
+          onClose={() => {
+            setFolderCreating(false);
+            setFolderRenaming("");
+          }}
+        />
+      )}
+      {folderDeleting && (
+        <Modal
+          title="删除文件夹"
+          onClose={() => {
+            if (!folderActionPending) setFolderDeleting(null);
+          }}
+        >
+          <p>
+            将「{workspaceLabel(folderDeleting.path, folders.root)}」和其中的{" "}
+            {folderDeleting.files}{" "}
+            个文件移到知识库回收站。子文件夹会一起移入，你可以撤销删除。
+          </p>
+          <footer className="modal-footer">
+            <button
+              className="secondary"
+              disabled={folderActionPending}
+              onClick={() => setFolderDeleting(null)}
+            >
+              取消
+            </button>
+            <button
+              className="primary note-delete-confirm"
+              disabled={folderActionPending}
+              onClick={() => void trashFolder()}
+            >
+              {folderActionPending ? "正在移动…" : "移到回收站"}
+            </button>
+          </footer>
+        </Modal>
       )}
       {optimizing && (
         <NoteOptimization
@@ -1919,6 +2264,33 @@ export default function App() {
               当前只更新所选子文件夹内的链接。如需同时更新其他目录的引用，请先打开整个知识库。
             </p>
           )}
+          <label>
+            目标文件夹
+            <select
+              value={
+                [folders.root, ...folders.folders].includes(
+                  noteFolder(movePath),
+                )
+                  ? noteFolder(movePath)
+                  : ""
+              }
+              disabled={noteActionPending}
+              onChange={(event) => {
+                if (!event.target.value) return;
+                setMovePath(
+                  event.target.value +
+                    "/" +
+                    movePath.slice(movePath.lastIndexOf("/") + 1),
+                );
+                setMovePreview(null);
+              }}
+            >
+              <option value="" disabled>
+                选择工作台文件夹
+              </option>
+              <FolderOptions {...folders} />
+            </select>
+          </label>
           <label>
             知识库内的新位置
             <input

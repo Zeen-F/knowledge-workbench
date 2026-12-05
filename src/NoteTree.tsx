@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
+  ChevronRight,
   FileText,
   Folder,
   Link2,
@@ -9,6 +10,8 @@ import {
   Trash2,
 } from "lucide-react";
 import type { NoteSummary } from "../shared/contracts";
+import { noteFolder, noteTreePath } from "../shared/note-folders";
+import { childNoteHierarchy } from "./note-navigation";
 
 type Branch = {
   notes: NoteSummary[];
@@ -28,101 +31,160 @@ type MenuOpener = (
   x: number,
   y: number,
 ) => void;
-type BranchProps = Omit<TreeProps, "notes"> & { openMenu?: MenuOpener };
+type NoteItemsProps = Omit<TreeProps, "notes" | "basePath"> & {
+  openMenu?: MenuOpener;
+  childrenByParent: Map<string, NoteSummary[]>;
+  activeTrail: Set<string>;
+  compact: boolean;
+};
+type BranchProps = NoteItemsProps & {
+  activeRoot: string;
+  onFolderMenu?: (path: string, x: number, y: number) => boolean;
+};
+const noFolders: string[] = [];
 type NoteAction = "title" | "move" | "copy-link" | "optimize" | "delete";
 const PAGE_SIZE = 100;
-function BranchNotes({
-  branch,
-  prefix,
-  compact,
-  active,
-  dirty,
-  onOpen,
-  openMenu,
-  basePath,
-}: BranchProps & {
-  branch: Branch;
-  prefix: string;
-  compact: boolean;
-}) {
+
+function NoteTreeItem({
+  note,
+  ...props
+}: NoteItemsProps & { note: NoteSummary }) {
+  const {
+    active,
+    activeTrail,
+    childrenByParent,
+    compact,
+    dirty,
+    onOpen,
+    openMenu,
+  } = props;
+  const [choice, setChoice] = useState<{ active: string; open: boolean }>();
+  const groupId = useId();
+  const children = childrenByParent.get(note.path);
+  const open =
+    choice?.active === active
+      ? choice.open
+      : !compact || activeTrail.has(note.path);
+  const button = (
+    <button
+      className={"note-row" + (active === note.path ? " active" : "")}
+      title={note.path}
+      aria-haspopup={openMenu ? "menu" : undefined}
+      onClick={() => onOpen(note.path)}
+      onContextMenu={
+        openMenu &&
+        ((event) => {
+          event.preventDefault();
+          openMenu(event.currentTarget, note, event.clientX, event.clientY);
+        })
+      }
+      onKeyDown={
+        openMenu &&
+        ((event) => {
+          if (
+            event.key !== "ContextMenu" &&
+            !(event.shiftKey && event.key === "F10")
+          )
+            return;
+          event.preventDefault();
+          const bounds = event.currentTarget.getBoundingClientRect();
+          openMenu(event.currentTarget, note, bounds.left, bounds.bottom);
+        })
+      }
+    >
+      <FileText size={14} />
+      <div>
+        <span>{note.title}</span>
+      </div>
+      {dirty(note.path) && <b className="dirty-dot" />}
+    </button>
+  );
+  if (!children?.length) return button;
+  return (
+    <div className="note-family">
+      <div className="note-family-heading">
+        <button
+          type="button"
+          className="note-family-toggle"
+          aria-label={
+            (open ? "折叠" : "展开") + "「" + note.title + "」的子笔记"
+          }
+          aria-controls={open ? groupId : undefined}
+          aria-expanded={open}
+          onClick={() => setChoice({ active, open: !open })}
+        >
+          <ChevronRight size={13} />
+        </button>
+        {button}
+        <small
+          className="note-family-count"
+          aria-label={children.length + " 篇子笔记"}
+        >
+          {children.length}
+        </small>
+      </div>
+      {open && (
+        <div
+          className="note-family-children"
+          role="group"
+          id={groupId}
+          aria-label={note.title + "的子笔记"}
+        >
+          <NoteItems {...props} notes={children} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function NoteItems({
+  notes,
+  ...props
+}: NoteItemsProps & { notes: NoteSummary[] }) {
   const [limit, setLimit] = useState(PAGE_SIZE);
-  const visible = branch.notes.slice(0, limit);
-  const selected = branch.notes.find((note) => note.path === active);
+  const visible = notes.slice(0, limit);
+  const selected = notes.find((note) => props.activeTrail.has(note.path));
   if (selected && !visible.includes(selected)) visible.push(selected);
   return (
     <>
-      {visible.map((note) => {
-        return (
-          <button
-            key={note.path}
-            className={`note-row ${active === note.path ? "active" : ""}`}
-            title={note.path}
-            aria-haspopup={openMenu ? "menu" : undefined}
-            onClick={() => onOpen(note.path)}
-            onContextMenu={
-              openMenu &&
-              ((event) => {
-                event.preventDefault();
-                openMenu(
-                  event.currentTarget,
-                  note,
-                  event.clientX,
-                  event.clientY,
-                );
-              })
-            }
-            onKeyDown={
-              openMenu &&
-              ((event) => {
-                if (
-                  event.key !== "ContextMenu" &&
-                  !(event.shiftKey && event.key === "F10")
-                )
-                  return;
-                event.preventDefault();
-                const bounds = event.currentTarget.getBoundingClientRect();
-                openMenu(event.currentTarget, note, bounds.left, bounds.bottom);
-              })
-            }
-          >
-            <FileText size={14} />
-            <div>
-              <span>{note.title}</span>
-            </div>
-            {dirty(note.path) && <b className="dirty-dot" />}
-          </button>
-        );
-      })}
-      {branch.notes.length > limit && (
+      {visible.map((note) => (
+        <NoteTreeItem key={note.path} note={note} {...props} />
+      ))}
+      {notes.length > limit && (
         <button
           className="note-row note-more"
           onClick={() => setLimit((value) => value + PAGE_SIZE)}
         >
-          再显示 {Math.min(PAGE_SIZE, branch.notes.length - limit)} 篇（共{" "}
-          {branch.notes.length} 篇）
+          再显示 {Math.min(PAGE_SIZE, notes.length - limit)} 篇（共{" "}
+          {notes.length} 篇）
         </button>
       )}
+    </>
+  );
+}
+
+function BranchNotes({
+  branch,
+  prefix,
+  activeRoot,
+  ...props
+}: BranchProps & {
+  branch: Branch;
+  prefix: string;
+}) {
+  return (
+    <>
+      <NoteItems {...props} notes={branch.notes} />
       {[...branch.children]
         .sort(([a], [b]) => a.localeCompare(b, "zh"))
         .map(([name, child]) => (
           <TreeFolder
+            {...props}
             key={name}
             name={name}
             branch={child}
+            activeRoot={activeRoot}
             prefix={prefix + name + "/"}
-            compact={compact}
-            active={active}
-            dirty={dirty}
-            onOpen={onOpen}
-            openMenu={openMenu}
-            basePath={basePath}
-            label={
-              basePath && prefix === basePath + "/"
-                ? { Cards: "知识卡", Journal: "学习记录", Assets: "附件" }[
-                    name
-                  ] || name
-                : name
-            }
           />
         ))}
     </>
@@ -131,10 +193,8 @@ function BranchNotes({
 function TreeFolder(
   props: BranchProps & {
     name: string;
-    label: string;
     branch: Branch;
     prefix: string;
-    compact: boolean;
   },
 ) {
   const [choice, setChoice] = useState<{ active: string; open: boolean }>();
@@ -142,7 +202,7 @@ function TreeFolder(
   const open =
     choice?.active === props.active
       ? choice.open
-      : !props.compact || props.active.startsWith(props.prefix);
+      : !props.compact || props.activeRoot.startsWith(props.prefix);
   return (
     <details open={open} className="note-folder">
       <summary
@@ -150,9 +210,35 @@ function TreeFolder(
           event.preventDefault();
           setChoice({ active: props.active, open: !open });
         }}
+        onContextMenu={(event) => {
+          if (
+            props.onFolderMenu?.(
+              props.prefix.slice(0, -1),
+              event.clientX,
+              event.clientY,
+            )
+          )
+            event.preventDefault();
+        }}
+        onKeyDown={(event) => {
+          if (
+            event.key !== "ContextMenu" &&
+            !(event.shiftKey && event.key === "F10")
+          )
+            return;
+          const box = event.currentTarget.getBoundingClientRect();
+          if (
+            props.onFolderMenu?.(
+              props.prefix.slice(0, -1),
+              box.left,
+              box.bottom,
+            )
+          )
+            event.preventDefault();
+        }}
       >
         <Folder size={14} />
-        <span>{props.label}</span>
+        <span>{props.name}</span>
         <small>{props.branch.count}</small>
       </summary>
       {open && (
@@ -166,11 +252,17 @@ function TreeFolder(
 export function NoteTree({
   notes,
   basePath = "",
+  managedRoot = "",
+  folders = noFolders,
   onAction,
+  onFolderMenu,
   canOptimize = false,
   ...props
 }: TreeProps & {
+  managedRoot?: string;
+  folders?: string[];
   onAction?: (action: NoteAction, note: NoteSummary) => void;
+  onFolderMenu?: BranchProps["onFolderMenu"];
   canOptimize?: boolean;
 }) {
   const menu = useRef<HTMLDivElement>(null);
@@ -235,38 +327,62 @@ export function NoteTree({
       onAction?.(action, note);
   }
   const base = basePath ? basePath.replace(/\/$/, "") + "/" : "";
+  const hierarchy = useMemo(() => childNoteHierarchy(notes), [notes]);
+  const { activeRoot, activeTrail } = useMemo(() => {
+    const activeTrail = new Set<string>();
+    let activeRoot = props.active;
+    for (
+      let current = props.active;
+      current;
+      current = hierarchy.parents.get(current) || ""
+    ) {
+      activeRoot = current;
+      activeTrail.add(current);
+    }
+    return { activeRoot: noteTreePath(activeRoot, managedRoot), activeTrail };
+  }, [hierarchy, props.active, managedRoot]);
   const root = useMemo(() => {
     const root: Branch = { notes: [], children: new Map(), count: 0 };
-    for (const note of notes) {
+    function branchAt(directory: string, counted = false) {
       let branch = root;
-      branch.count++;
-      for (const folder of (base && note.path.startsWith(base)
-        ? note.path.slice(base.length)
-        : note.path
-      )
-        .split("/")
-        .slice(0, -1)) {
-        if (!branch.children.has(folder))
-          branch.children.set(folder, {
-            notes: [],
-            children: new Map(),
-            count: 0,
-          });
-        branch = branch.children.get(folder)!;
-        branch.count++;
+      if (counted) branch.count++;
+      const relative = base
+        ? (directory + "/").startsWith(base)
+          ? directory.slice(base.length)
+          : ""
+        : directory;
+      for (const folder of relative.split("/").filter(Boolean)) {
+        let next = branch.children.get(folder);
+        if (!next) {
+          next = { notes: [], children: new Map(), count: 0 };
+          branch.children.set(folder, next);
+        }
+        branch = next;
+        if (counted) branch.count++;
       }
-      branch.notes.push(note);
+      return branch;
+    }
+    for (const folder of folders) branchAt(folder);
+    for (const note of notes) {
+      if (hierarchy.parents.has(note.path)) continue;
+      branchAt(
+        noteFolder(noteTreePath(note.path, managedRoot)),
+        true,
+      ).notes.push(note);
     }
     return root;
-  }, [notes, base]);
+  }, [hierarchy, notes, base, managedRoot, folders]);
   return (
     <>
       <BranchNotes
         branch={root}
         prefix={base}
-        basePath={basePath}
+        childrenByParent={hierarchy.children}
+        activeRoot={activeRoot}
+        activeTrail={activeTrail}
         compact={notes.length > 300}
         openMenu={onAction ? openMenu : undefined}
+        onFolderMenu={onFolderMenu}
         {...props}
       />
       {onAction && (

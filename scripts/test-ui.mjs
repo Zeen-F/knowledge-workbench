@@ -134,15 +134,40 @@ try {
   await page.getByRole("button", { name: "撤销删除", exact: true }).click();
   await expect(row("电路学习记录")).toBeVisible();
   expect(fs.readFileSync(movedPath, "utf8")).toBe(movedNote);
-  checkpoint("learning-log-templates");
-  const learningLogs = page
-    .locator("nav")
-    .getByRole("button", { name: /^学习记录/ });
+  checkpoint("folder-workspaces-and-blank-notes");
+  const workspace = page.getByRole("combobox", {
+    name: "文件夹工作区",
+    exact: true,
+  });
+  let folder = "KnowledgeWorkbench/模拟电路";
+  let journal = path.join(vault, folder);
+  const folderDialog = page.getByRole("dialog", { name: "新建文件夹" });
+  await expect(
+    page.locator("nav").getByRole("button", { name: /^(知识卡|学习记录)/ }),
+  ).toHaveCount(0);
+  await page.getByRole("button", { name: "新建文件夹", exact: true }).click();
+  await folderDialog.getByLabel("文件夹名称").fill("模拟电路");
+  await folderDialog
+    .getByRole("button", { name: "创建并打开", exact: true })
+    .click();
+  await expect(workspace).toHaveValue(folder);
+  expect(fs.statSync(journal).isDirectory()).toBe(true);
+  await expect(row("电路学习记录")).toHaveCount(0);
+  let nestedFolder = folder + "/仿真";
+  await page.getByRole("button", { name: "新建文件夹", exact: true }).click();
+  await expect(
+    folderDialog.getByRole("combobox", { name: "上级文件夹", exact: true }),
+  ).toHaveValue(folder);
+  await folderDialog.getByLabel("文件夹名称").fill("仿真");
+  await folderDialog
+    .getByRole("button", { name: "创建并打开", exact: true })
+    .click();
+  await expect(workspace).toHaveValue(nestedFolder);
+  expect(fs.statSync(path.join(vault, nestedFolder)).isDirectory()).toBe(true);
+  await workspace.selectOption(folder);
   const newNote = page.getByRole("dialog", { name: "写一篇新笔记" });
   const title = newNote.getByLabel("新笔记标题");
-  const templatePreview = newNote.getByRole("region", { name: "模板预览" });
-  const journal = path.join(vault, "KnowledgeWorkbench/Journal");
-  const readJournal = (prefix) =>
+  const readNote = (prefix) =>
     fs.readFileSync(
       path.join(
         journal,
@@ -150,42 +175,90 @@ try {
       ),
       "utf8",
     );
-  await learningLogs.click();
   await page.getByRole("button", { name: /^写一篇笔记/ }).click();
   await expect(
-    newNote.getByRole("combobox", { name: "类型", exact: true }),
-  ).toHaveValue("learning-log");
-  await expect(newNote.getByRole("radio")).toHaveCount(10);
-  await expect(
-    newNote.getByRole("radio", { name: "空白", exact: true }),
-  ).toBeChecked();
-  await expect(templatePreview).toContainText("正文只插入笔记标题");
+    newNote.getByRole("combobox", { name: "保存到", exact: true }),
+  ).toHaveValue(folder);
+  await expect(newNote.getByRole("radio")).toHaveCount(0);
   await title.fill("空白学习记录");
   await title.press("Enter");
   await expect(page.getByLabel("笔记编辑器")).toContainText("空白学习记录");
-  expect(readJournal("空白学习记录").split("---").at(-1).trim()).toBe(
+  expect(readNote("空白学习记录").split("---").at(-1).trim()).toBe(
     "# 空白学习记录",
   );
-  await learningLogs.click();
+  await page.reload();
+  await expect(workspace).toHaveValue(folder);
   await page.keyboard.press("ControlOrMeta+n");
   await expect(
-    newNote.getByRole("combobox", { name: "类型", exact: true }),
-  ).toHaveValue("learning-log");
-  await newNote.getByRole("radio", { name: "仿真实验" }).check();
-  await expect(templatePreview).toContainText("指标与测量方法");
-  await expect(templatePreview).toContainText("偏差与下一轮验证");
-  await newNote.screenshot({
-    path: "output/playwright/learning-log-templates.png",
-  });
+    newNote.getByRole("combobox", { name: "保存到", exact: true }),
+  ).toHaveValue(folder);
   await title.fill("仿真实验记录");
   await newNote.getByRole("button", { name: "开始写作" }).click();
   await expect(page.getByLabel("笔记编辑器")).toContainText("仿真实验记录");
-  expect(readJournal("仿真实验记录").match(/^## .+$/gm)).toEqual([
-    "## 电路与仿真条件",
-    "## 指标与测量方法",
-    "## 结果与证据",
-    "## 偏差与下一轮验证",
-  ]);
+  expect(readNote("仿真实验记录").split("---").at(-1).trim()).toBe(
+    "# 仿真实验记录",
+  );
+  await page.getByLabel("搜索知识库").fill("电路学习记录");
+  await expect(noteList).toContainText("没有找到匹配笔记");
+  await workspace.selectOption("");
+  await expect(row("电路学习记录")).toBeVisible();
+  await row("电路学习记录").click({ button: "right" });
+  await page.getByRole("menuitem", { name: "重命名或移动笔记" }).click();
+  await moveDialog
+    .getByRole("combobox", { name: "目标文件夹", exact: true })
+    .selectOption(folder);
+  await moveDialog.getByRole("button", { name: "预览链接更新" }).click();
+  await moveDialog.getByRole("button", { name: "确认移动并更新链接" }).click();
+  await expect(row("电路学习记录")).toHaveAttribute(
+    "title",
+    folder + "/新文件名.md",
+  );
+  expect(fs.existsSync(movedPath)).toBe(false);
+  await workspace.selectOption(folder);
+  checkpoint("folder-rename-trash-and-undo");
+  const oldFolder = folder;
+  const listNote = path.join(vault, "目录引用测试.md");
+  fs.writeFileSync(
+    listNote,
+    "# 目录引用测试\n\n[[" + oldFolder + "/新文件名]]\n",
+  );
+  await row("仿真实验记录").click();
+  await page.getByRole("button", { name: "文件夹操作", exact: true }).click();
+  await page
+    .getByRole("menuitem", { name: "重命名文件夹", exact: true })
+    .click();
+  const renameFolder = page.getByRole("dialog", { name: "重命名文件夹" });
+  await expect(renameFolder.getByLabel("文件夹名称")).toHaveValue("模拟电路");
+  await renameFolder.getByLabel("文件夹名称").fill("模拟电路实验");
+  await renameFolder
+    .getByRole("button", { name: "保存名称", exact: true })
+    .click();
+  folder = "KnowledgeWorkbench/模拟电路实验";
+  journal = path.join(vault, folder);
+  nestedFolder = folder + "/仿真";
+  await expect(workspace).toHaveValue(folder);
+  await expect(renameFolder).toHaveCount(0);
+  await expect(page.getByLabel("笔记编辑器")).toContainText("仿真实验记录");
+  expect(fs.existsSync(path.join(vault, oldFolder))).toBe(false);
+  expect(fs.statSync(path.join(vault, nestedFolder)).isDirectory()).toBe(true);
+  expect(fs.readFileSync(listNote, "utf8")).toContain(
+    "[[" + folder + "/新文件名]]",
+  );
+  await workspace.selectOption("");
+  const folderHeading = noteList
+    .locator("summary")
+    .filter({ hasText: "模拟电路实验" });
+  await folderHeading.click({ button: "right" });
+  await page.getByRole("menuitem", { name: "删除文件夹", exact: true }).click();
+  const deleteFolder = page.getByRole("dialog", { name: "删除文件夹" });
+  await expect(deleteFolder).toContainText("模拟电路实验");
+  await deleteFolder.getByRole("button", { name: "移到回收站" }).click();
+  await expect(folderHeading).toHaveCount(0);
+  expect(fs.existsSync(journal)).toBe(false);
+  await page.getByRole("button", { name: "撤销删除", exact: true }).click();
+  await expect(workspace).toHaveValue(folder);
+  await expect(row("仿真实验记录")).toBeVisible();
+  expect(readNote("仿真实验记录")).toContain("# 仿真实验记录");
   checkpoint("note-optimization-preview");
   const assetPath = "KnowledgeWorkbench/Assets/ime-probe.png";
   fs.writeFileSync(
@@ -338,15 +411,21 @@ try {
   const childName = childDialog.getByRole("textbox", { name: "新笔记标题" });
   await expect(childName).toBeFocused();
   await childName.fill(childTitle);
-  await childDialog.getByRole("radio", { name: "公式推导" }).check();
+  await expect(childDialog.getByRole("combobox")).toHaveCount(0);
   await childDialog.getByRole("button", { name: "创建并打开" }).click();
-  await expect(childFlowEditor).toContainText("目标与已知条件");
+  await expect(childFlowEditor).toContainText(childTitle);
   const backlink = childFlowEditor.getByRole("link", { name: "返回父笔记" });
   await expect(backlink).toBeVisible();
+  const childrenDir = journal;
   const childFile = fs
-    .readdirSync(journal)
+    .readdirSync(childrenDir)
     .find((file) => file.startsWith(childTitle + "--"));
   expect(childFile).toBeDefined();
+  await expect(
+    noteList
+      .getByRole("group", { name: parentTitle + "的子笔记", exact: true })
+      .getByRole("button", { name: childTitle, exact: true }),
+  ).toBeVisible();
   const savedParent = fs.readFileSync(parentPath, "utf8");
   const beforeLink = parentRaw.slice(
     0,
@@ -364,7 +443,7 @@ try {
   await page.keyboard.insertText("\n" + derivedText);
   await childFlowEditor.press("ControlOrMeta+s");
   await expect
-    .poll(() => fs.readFileSync(path.join(journal, childFile), "utf8"))
+    .poll(() => fs.readFileSync(path.join(childrenDir, childFile), "utf8"))
     .toContain(derivedText);
   await backlink.click();
   const childLink = childFlowEditor.getByRole("link", {
@@ -627,6 +706,9 @@ try {
   await reviewEditor.click();
   await reviewEditor.press("ControlOrMeta+a");
   await page.keyboard.insertText("# 界面审核测试\n\n已人工修改，部分接受。");
+  await page
+    .getByRole("combobox", { name: "保存到", exact: true })
+    .selectOption(nestedFolder);
   await page.getByRole("button", { name: "确认并保存", exact: true }).click();
   await expect
     .poll(async () => {
@@ -637,6 +719,7 @@ try {
   const accepted = (await request("/proposals")).find(
     (p) => p.id === proposal.id,
   );
+  expect(path.posix.dirname(accepted.acceptedPath)).toBe(nestedFolder);
   expect(
     fs.readFileSync(path.join(vault, accepted.acceptedPath), "utf8"),
   ).toContain("部分接受");
@@ -828,7 +911,8 @@ try {
         "workspace-default-and-counts",
         "sidebar-title-and-file-rename",
         "sidebar-link-copy-and-recoverable-delete",
-        "learning-log-template-picker-and-blank",
+        "custom-workspaces-and-blank-notes",
+        "folder-rename-link-update-trash-and-undo",
         "note-optimization-scoped-reference-preview",
         "ime-composition-on-first-line-after-images",
         "editor-context-child-note-and-hover-round-trip",

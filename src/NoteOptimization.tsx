@@ -8,7 +8,7 @@ import {
 } from "../shared/contracts";
 import { api, type ApiError } from "./client";
 import { Modal, codexCliLabels, useCodexCliStatus } from "./Panels";
-import { matchesNoteSection } from "./note-navigation";
+import { isFormalNote } from "./note-navigation";
 import type { CodexOptions } from "../shared/codex-options";
 import { CodexOptionsFields, CodexOptionsSummary } from "./CodexOptions";
 import { assetUrl } from "./markdown";
@@ -39,8 +39,7 @@ export function NoteOptimization({
         notes
           .filter(
             (candidate) =>
-              candidate.path !== note.path &&
-              matchesNoteSection(candidate, "all"),
+              candidate.path !== note.path && isFormalNote(candidate),
           )
           .map((candidate) => [candidate.path, candidate]),
       ),

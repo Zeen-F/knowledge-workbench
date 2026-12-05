@@ -20,7 +20,11 @@ import {
   type Provider,
 } from "../shared/contracts.ts";
 import { AppError, atomicWrite, digest, now, readUtf8, slug } from "./files.ts";
-import { formatMarkdown, parseMarkdown } from "./markdown.ts";
+import {
+  createLinkRewriter,
+  formatMarkdown,
+  parseMarkdown,
+} from "./markdown.ts";
 import { callProvider, type ModelImages } from "./provider.ts";
 import type { callCodexCli } from "./codex-cli.ts";
 import type { ReviewTurnProgress } from "./codex-review.ts";
@@ -750,7 +754,7 @@ export class Processing {
         continuation ??
         (revision
           ? `按照当前任务目录 AGENTS.md 优化指定笔记。用户确认把目标笔记作者留下的原问题、批注、待办与下面的补充要求交给你。结合随附图片把能完成的答案、计算和推导写入对应正文。保留原标题、原有观察、图像引用、出处、公式和未决问题。\n仅返回 JSON {"markdown":"完整的优化后正文，不含 YAML 属性","unresolved":["需人工核对的问题"],"annotationResponses":[{"line":1,"state":"answered","response":"本条的实质答案，或能完成的部分及缺少的具体条件"}],"childNotes":[{"key":"derivation","title":"详细推导","markdown":"独立子笔记的完整正文"}]}。annotationResponses 的 line 必须与下面列出的作者批注逐一对应，每条只出现一次。需补条件时使用 needs-context。需要子笔记时，在 parent markdown 对应位置使用 [详细推导](child-note:derivation)，内容放入 childNotes。没有列出的其他作者批注也应在正文处理。\n用户补充要求：${job.snapshot.instruction || "按原笔记用途整理"}\n目标笔记：${JSON.stringify({ title: revision.title, content: revision.content })}\n作者批注（行号以发送的正文为准）：${JSON.stringify(revision.annotations || [])}\n随附图片（编号对应附件顺序）：${JSON.stringify(imageOrder)}\n未能随附的图片：${JSON.stringify(revision.imageIssues || [])}\n已确认参考笔记：${JSON.stringify(job.snapshot.references)}`
-          : `把材料整理为少量主题知识卡与一篇学习记录。仅返回 JSON：{"drafts":[{"title":"标题","action":"create或amend","noteType":"concept或learning-log","markdown":"完整Markdown正文","sourceIds":["真实材料UUID"],"unresolved":["疑点"]}]}。amend 仅允许所提供参考笔记，必须附 targetPath 与 baseHash 原值；保留原有 YAML 属性、用户想法、来源及未解决问题。区分原始信息与推断，不声称已经验证。新稿用 create。每份至少一个真实来源。\n用户要求：${job.snapshot.instruction}\n逐项提取：${JSON.stringify(this.get(job.id).items)}\n材料来源：${JSON.stringify(job.snapshot.sources.map((s) => ({ id: s.id, ref: s.ref })))}\n参考笔记：${JSON.stringify(job.snapshot.references)}`);
+          : `按材料内容整理成一篇或数篇有明确主题的笔记，按需组织正文。仅返回 JSON：{"drafts":[{"title":"标题","action":"create或amend","noteType":"concept或learning-log","markdown":"完整Markdown正文","sourceIds":["真实材料UUID"],"unresolved":["疑点"]}]}。amend 仅允许所提供参考笔记，必须附 targetPath 与 baseHash 原值；保留原有 YAML 属性、用户想法、来源及未解决问题。区分原始信息与推断，不声称已经验证。新稿用 create。每份至少一个真实来源。\n用户要求：${job.snapshot.instruction}\n逐项提取：${JSON.stringify(this.get(job.id).items)}\n材料来源：${JSON.stringify(job.snapshot.sources.map((s) => ({ id: s.id, ref: s.ref })))}\n参考笔记：${JSON.stringify(job.snapshot.references)}`);
       const loadImages = () =>
         revision?.images && (!followUp || !threadId)
           ? optimizationImages(this.vault, revision.images)
@@ -1249,6 +1253,7 @@ export class Processing {
       hash: string,
     ) => Promise<NoteLike>,
     expectedDraftHash?: string,
+    folder?: string,
   ) {
     this.assertIdle(id);
     // Synchronize a fresh file version before reserving the asynchronous acceptance.
@@ -1260,6 +1265,7 @@ export class Processing {
         markdown,
         saveManaged,
         expectedDraftHash,
+        folder,
       );
     } finally {
       this.accepting.delete(id);
@@ -1282,6 +1288,7 @@ export class Processing {
       hash: string,
     ) => Promise<NoteLike>,
     expectedDraftHash?: string,
+    folder?: string,
   ) {
     const p = this.getProposal(id);
     if (p.status === "accepted") return { path: p.acceptedPath };
@@ -1348,7 +1355,7 @@ export class Processing {
     const target =
       p.action === "amend"
         ? p.targetPath!
-        : `${this.vault.managed}/${p.noteType === "learning-log" ? "Journal" : "Cards"}/${slug(p.title)}--${p.id}.md`;
+        : (intent?.target ?? this.vault.newNotePath(p.title, p.id, folder));
     const current = fs.existsSync(this.vault.absolute(target))
       ? this.vault.read(target)
       : null;
@@ -1388,13 +1395,22 @@ export class Processing {
         409,
         "ACCEPT_IN_PROGRESS",
       );
+    const relocate =
+      !intent && p.action === "create"
+        ? createLinkRewriter(p.path, target, this.vault.linkPaths())
+        : undefined;
     const children = !intent
       ? prepareChildNotes(
           this.vault,
           p.id,
           target,
-          markdown,
-          p.childNotes,
+          relocate ? relocate(markdown, p.path) : markdown,
+          relocate
+            ? p.childNotes?.map((child) => ({
+                ...child,
+                markdown: relocate(child.markdown, p.path),
+              }))
+            : p.childNotes,
           p.legacyChildren,
         )
       : undefined;

@@ -109,7 +109,7 @@ for (const mode of ["missing", "ambiguous"] as const)
       (e: any) => e.code === "SOURCE_UNAVAILABLE",
     );
     assert.equal(
-      f.vault.list().filter((n) => n.path.includes("/Cards/")).length,
+      f.vault.list().filter((n) => n.id === p.id && n.path !== p.path).length,
       0,
     );
   });

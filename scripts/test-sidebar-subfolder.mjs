@@ -146,9 +146,7 @@ try {
   await modal.getByRole("button", { name: "开始写作", exact: true }).click();
   await expect(page.getByLabel("笔记编辑器")).toContainText("子目录中新建");
   expect(
-    fs
-      .readdirSync(path.join(selected, "Cards"))
-      .some((name) => name.startsWith("子目录中新建")),
+    fs.readdirSync(selected).some((name) => name.startsWith("子目录中新建")),
   ).toBe(true);
   expect(fs.existsSync(path.join(selected, "KnowledgeWorkbench"))).toBe(false);
   await page.screenshot({ path: path.join(output, "subfolder-expanded.png") });

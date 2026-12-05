@@ -5,10 +5,6 @@ import { createServer } from "node:http";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import {
-  LEARNING_LOG_TEMPLATE_IDS,
-  learningLogBody,
-} from "../shared/learning-log-templates.ts";
-import {
   API_VERSION,
   batchExecutorSchema,
   childNoteParentSchema,
@@ -18,6 +14,7 @@ import {
   providerSchema,
   relativePathSchema,
   deletedNoteSchema,
+  deletedFolderSchema,
   hashSchema,
 } from "../shared/contracts.ts";
 import {
@@ -213,6 +210,7 @@ export async function startService(options: ServiceOptions) {
             root: vault.root,
             scope: vault.scope,
             scopePath: vault.scopePath,
+            managed: vault.managed,
             id: vaultId,
           }
         : null,
@@ -277,13 +275,41 @@ export async function startService(options: ServiceOptions) {
       ? paperdesk!.save(relative, content, hash)
       : vault!.save(relative, content, hash);
   app.get("/api/notes", (req, res) => {
-    const { q, scope } = z
+    const { q, scope, folder } = z
       .object({
         q: z.string().default(""),
         scope: z.enum(["workbench", "vault"]).default("vault"),
+        folder: relativePathSchema.optional(),
       })
       .parse(req.query);
-    res.json(vault!.search(q, scope));
+    res.json(vault!.search(q, scope, folder));
+  });
+  app.get("/api/folders", (_req, res) => res.json(vault!.noteFolders()));
+  const folderName = z.string().trim().min(1).max(60);
+  app.post("/api/folders", (req, res) => {
+    const { name, parent } = z
+      .object({
+        name: folderName,
+        parent: relativePathSchema.optional(),
+      })
+      .parse(req.body);
+    res.status(201).json(vault!.createNoteFolder(name, parent));
+  });
+  app.post("/api/folders/rename", (req, res) => {
+    const { path, name } = route.extend({ name: folderName }).parse(req.body);
+    res.json(vault!.renameNoteFolder(path, name));
+  });
+  app.get("/api/folders/trash", (req, res) => {
+    res.json(vault!.previewFolderTrash(route.parse(req.query).path));
+  });
+  app.post("/api/folders/trash", (req, res) => {
+    const { path, expectedHash } = route
+      .extend({ expectedHash: hashSchema })
+      .parse(req.body);
+    res.json(vault!.trashFolder(path, expectedHash));
+  });
+  app.post("/api/folders/restore", (req, res) => {
+    res.json(vault!.restoreFolder(deletedFolderSchema.parse(req.body)));
   });
   app.post("/api/refresh", (_req, res) => {
     const scan = vault!.scan(),
@@ -297,31 +323,24 @@ export async function startService(options: ServiceOptions) {
   app.post("/api/notes", (req, res) => {
     const b = z
       .object({
-        title: z.string().min(1).max(200),
-        noteType: z.enum(["concept", "learning-log"]).default("concept"),
-        learningTemplate: z.enum(LEARNING_LOG_TEMPLATE_IDS).optional(),
+        title: z
+          .string()
+          .trim()
+          .min(1)
+          .max(200)
+          .regex(/^[^\r\n]+$/),
+        noteType: z.enum(["note", "concept", "learning-log"]).default("note"),
+        folder: relativePathSchema.optional(),
         parent: childNoteParentSchema.optional(),
       })
-      .refine(
-        (note) =>
-          note.noteType === "learning-log" ||
-          note.learningTemplate === undefined,
-        {
-          message: "请选择学习记录类型后再使用学习记录模板",
-        },
-      )
       .parse(req.body);
-    const content =
-      b.learningTemplate === undefined
-        ? undefined
-        : learningLogBody(b.title, b.learningTemplate);
     if (b.parent) {
-      res
-        .status(201)
-        .json(vault!.createChild(b.title, b.noteType, b.parent, content));
+      res.status(201).json(vault!.createChild(b.title, b.noteType, b.parent));
       return;
     }
-    res.status(201).json(vault!.create(b.title, b.noteType, content));
+    res
+      .status(201)
+      .json(vault!.create(b.title, b.noteType, undefined, b.folder));
   });
   app.put("/api/note", async (req, res) => {
     const b = save.parse(req.body);
@@ -608,7 +627,11 @@ export async function startService(options: ServiceOptions) {
   });
   app.post("/api/proposals/:id/accept", async (req, res) => {
     const b = z
-      .object({ markdown: z.string().max(500000), expectedHash: hashSchema })
+      .object({
+        markdown: z.string().max(500000),
+        expectedHash: hashSchema,
+        folder: relativePathSchema.optional(),
+      })
       .parse(req.body);
     res.json(
       await processing!.accept(
@@ -616,6 +639,7 @@ export async function startService(options: ServiceOptions) {
         b.markdown,
         saveNote,
         b.expectedHash,
+        b.folder,
       ),
     );
   });
