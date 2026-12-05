@@ -1,6 +1,6 @@
 # 实施和验收记录
 
-桌面版本：0.1.0-alpha.7（当前工作区含 2026-12-04～12-05 文件夹工作区与管理改动）；配套插件版本：0.1.0-alpha.8；最新记录日期：2026-12-05。定位为可运行的早期预览，尚未完成全部真实资料验收。公开安装包与构建验证以 [Releases](https://github.com/Zeen-F/knowledge-workbench/releases) 和对应提交的 Actions 结果为准；以下各阶段记录保留当时的验证边界。
+桌面版本：0.1.0-alpha.7（`main` 主干含文件夹工作区、离线互动演示与构建产物瘦身）；配套插件版本：0.1.0-alpha.8；最新记录日期：2026-12-06。定位为可运行的早期预览，尚未完成全部真实资料验收。公开安装包与构建验证以 [Releases](https://github.com/Zeen-F/knowledge-workbench/releases) 和对应提交的 Actions 结果为准；以下各阶段记录保留当时的验证边界。
 
 ## 已实现
 
@@ -188,3 +188,13 @@ Windows 主工作区经 SSH 核验为 `C:\Users\86177\Desktop\File\知识库开�
 工作台刷新时沿用普通 Markdown 的扫描入口。桌面正文链接和信息侧栏可打开同目录的 `*.interactive.html`，正文保留静态说明。演示的内联脚本在独立的 Electron 沙箱会话中执行，应用将已校验的附件内容通过内存协议送入窗口。使用方式见 [开发与使用](development.md#笔记互动演示)。
 
 本机 macOS 源码版 Electron 已验证合成资料的刷新、正文和侧栏点按、滑块与 SVG、缺失文件提示及网络和本机路径拦截。全量源码测试通过 127 项。独立 Skill 的首版样本已从同一入口核对默认值与两个变参点。首版表单重置存在读数滞留，临时副本将重算延到原生表单重置后，已核对读数恢复。Windows、正式安装包和 Codex 宿主实际点击另计。
+
+## 2026-12-06 主干统一、构建瘦身与工作区整理
+
+- 主干统一：将当前 `/Applications/知识工作台.app` 对应的文件夹工作区与文件夹管理源码整理提交到 `main`（位于已合入离线互动演示与 `cross-spawn` 补丁的 PR #13 之上），保持单一最新主干并清理历史过期分支。
+- 构建与产物瘦身：
+  - `package.json` 打包规则排除已由 Vite / esbuild 完整打包的 `!node_modules/**/*` 与 `!**/*.map`，并新增 `npm run clean:artifacts` 清理 `release/`、`output/` 与过期测试日志；
+  - `vite.config.ts` 与 `scripts/build.mjs` 默认关闭生产 sourcemap（可设 `KWB_SOURCEMAP=1` 按需开启）、移除 KaTeX 冗余 `.woff`/`.ttf` 字体（保留全部 20 个 `.woff2`）、拆分前端 vendor chunk（`codemirror`、`katex`、`markdown`、`react-vendor`），并压缩 `build/service.cjs` 与 `plugins/knowledge-workbench/dist/mcp.cjs`。
+- 实测产物对比：`dist/` 由 8.6 MB 降至 1.8 MB，`build/` 由 6.9 MB 降至 1.6 MB，插件 `mcp.cjs` 产物体积由 3.5 MB 降至 760 KB，内嵌面板 `workbench.html` 由 3.4 MB 降至 2.4 MB；临时 macOS 目录包验证 `app.asar` 由 80 MB 降至 6.5 MB，整包由 373 MB 降至 312 MB（验证后已用 `npm run clean:artifacts` 清理 `release/`）。
+- 文档与规范：`AGENTS.md` 改写为面向通用多 Agent 的工作区规范并补充单桌面端与测试后瘦身规则；同步更新 `README.md`、`docs/architecture.md`、`docs/development.md`、`docs/macos.md`、`docs/research-profiles.md` 与 `docs/sidebar-and-subfolders.md`。
+- 本轮已执行验证：`npm run lint`、`npm run typecheck`、`npm run test`（138/138 通过）、`npm run build` 与临时离线 macOS 打包体积核验；本次未替换已安装的 `/Applications/知识工作台.app`（原位应用包 `app.asar` 哈希保持不变），未运行打包后桌面 UI 回归、真实模型或远端 CI。

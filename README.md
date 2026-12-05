@@ -6,7 +6,7 @@
 
 ## 下载、启动与升级
 
-本次桌面预览版为 **0.1.0-alpha.7**，配套 Codex 插件为 **0.1.0-alpha.8**。在 [Release 页面](https://github.com/Zeen-F/knowledge-workbench/releases/tag/v0.1.0-alpha.7) 下载 `KnowledgeWorkbench-0.1.0-alpha.7-win-x64.exe`；可下载文件与校验值以页面实际提供的资产为准。本版新增学习记录模板、笔记链接预览和 Codex 修订审核。
+最近一次 GitHub 预览发布为 **0.1.0-alpha.7**，配套插件为 **0.1.0-alpha.8**。可在 [Release 页面](https://github.com/Zeen-F/knowledge-workbench/releases/tag/v0.1.0-alpha.7) 下载历史预览包；可下载文件与校验值以页面实际提供的资产为准。当前 `main` 主干源码在 `v0.1.0-alpha.7` 基础上进一步加入**自定义文件夹工作区与管理（改名更新双链、删除进回收站并可撤销）**、**同目录离线互动演示（`*.interactive.html` 隔离预览窗口）**以及构建产物瘦身。
 
 运行安装器后从原桌面快捷方式打开工作台，首次选择包含 `.obsidian` 的知识库根目录。完整安装包包含运行时，日常使用无需另装 Node.js。知识库和笔记保留在原位置，不放进源码目录或临时打包目录。
 
@@ -49,7 +49,9 @@ Apple Silicon Mac 的 [0.1.0-alpha.7 DMG](https://github.com/Zeen-F/knowledge-wo
 
 科研配置随每个批次固定版本，后续偏好变化不改写旧批次。详见 [科研笔记配置](docs/research-profiles.md) 和 [纸间交换协议](docs/paperdesk-protocol.md)。划词／手动选段翻译在纸间完成，需要核对选区并确认发送；工作台不会自动把 PDF 整页交给模型翻译。
 
-新建学习记录时可预览十种模板。空白模板默认只插入笔记标题，其他模板按论文精读、电路设计、仿真实验等用途提供小节。
+在 `KnowledgeWorkbench/` 内可创建、切换、重命名和删除文件夹工作区；文件夹改名会更新当前范围内可解析的双链并延续笔记历史，删除会将目录及附件移入知识库回收站并支持撤销。新建笔记默认从标题和空白正文开始，并可选择保存位置；子笔记继续挂在父笔记下并沿用父笔记所在目录。已有 `note_type`/`domain`/`status`/`source` 等属性保持可读。
+
+同目录的离线 `*.interactive.html` 附件可在桌面正文链接或信息侧栏中以独立隔离沙箱窗口打开，便于配合模拟 IC 等工程笔记交互演示；网页与内嵌面板保留静态正文阅读，详情见 [开发与使用](docs/development.md#笔记互动演示)。
 
 已有笔记可右键选择「交给 Codex 优化」。工作台从当前知识空间推荐有链接、反链或共同标签的笔记，也可以搜索添加。确认预览后，本机 Codex CLI 根据目标正文和选定的参考正文生成修订稿。在「待审稿」核对修改差异并确认后，正文写回原笔记，原有属性和版本历史保留。
 
@@ -102,7 +104,7 @@ npm.cmd run desktop:pack:win
 npm.cmd run desktop:dist:win
 ```
 
-macOS 将 `npm.cmd` 换为 `npm`，先 `npm run build` 再 `npm start`；目录包使用 `npm run desktop:pack:mac`，安装产物使用 `npm run desktop:dist:mac`。构建不自动发布。原生 macOS 运行、中文输入法组合输入和长时间写作仍需各自验收。
+macOS 将 `npm.cmd` 换为 `npm`，先 `npm run build` 再 `npm start`；目录包使用 `npm run desktop:pack:mac`，安装产物使用 `npm run desktop:dist:mac`。构建不自动发布；测试与打包验收完成后可运行 `npm run clean:artifacts` 清理 `release/`、`output/` 与过期日志，保持开发环境精简。原生 macOS 运行、中文输入法组合输入和长时间写作仍需各自验收。
 
 `src/` 为界面，`server/` 为存储与整理服务，`shared/` 为交换契约，`desktop/` 为桌面壳，`plugins/` 为 Codex 插件，`tests/` 使用合成资料。临时数据在忽略的 `.local/`，成品在忽略的 `release/`，私人笔记、截图、密钥和数据库不进入 Git。
 

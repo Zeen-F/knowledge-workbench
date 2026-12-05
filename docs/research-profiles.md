@@ -1,6 +1,6 @@
 # 科研笔记配置与 Codex 插件
 
-本页说明桌面 alpha.4 与插件 alpha.5 中的科研整理功能。发布状态见 [Releases](https://github.com/Zeen-F/knowledge-workbench/releases)；桌面升级后仍需准备并更新本机插件，在新对话中启用。
+自桌面 `0.1.0-alpha.4` 与配套插件 `0.1.0-alpha.5` 起引入以下科研整理能力，并在后续版本沿用。最新发布状态见 [Releases](https://github.com/Zeen-F/knowledge-workbench/releases)；桌面升级后仍需准备并更新本机插件，在新对话中启用。
 
 ## 使用
 

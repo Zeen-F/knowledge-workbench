@@ -9,8 +9,9 @@
     "node": ">=24"
   },
   "scripts": {
-    "lint": "prettier --check server shared src tests scripts/test-reliability-ui.mjs scripts/demo.mjs scripts/test-materials-review.mjs scripts/test-shanlan.mjs",
+    "lint": "prettier --check server shared src tests scripts/clean-artifacts.mjs scripts/test-reliability-ui.mjs scripts/demo.mjs scripts/test-materials-review.mjs scripts/test-shanlan.mjs",
     "typecheck": "tsc --noEmit",
+    "clean:artifacts": "node scripts/clean-artifacts.mjs",
     "demo": "node --import tsx scripts/demo.mjs",
     "test:reliability-ui": "node --import tsx scripts/test-reliability-ui.mjs",
     "dev": "node --import tsx scripts/dev.mjs",
@@ -53,7 +54,8 @@
       "dist/**/*",
       "plugins/**/*",
       "package.json",
-      "!**/*.{sqlite,db,log}",
+      "!node_modules/**/*",
+      "!**/*.{sqlite,db,log,map}",
       ".agents/plugins/marketplace.json"
     ],
     "asar": true,
