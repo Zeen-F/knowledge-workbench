@@ -205,6 +205,7 @@ try {
     .locator(".capture-card h3 button")
     .filter({ hasText: "第 3 页" })
     .click();
+  await writer.getByRole("tab", { name: "AI·来源", exact: true }).click();
   await expect(writer.locator(".context-panel")).toContainText("PDF 第 3 页");
   const importedImage = writer
     .locator(".cm-content img:not(.cm-widgetBuffer)")
@@ -314,6 +315,7 @@ try {
   );
   await stop(paper, paperBase);
   paper = null;
+  await writer.getByRole("tab", { name: "AI·来源", exact: true }).click();
   await writer.getByRole("button", { name: "回到纸间原页" }).click();
   await expect(writer.locator(".toast")).toContainText("纸间服务未连接");
   await expect(writer.locator(".context-panel")).toContainText("PDF 第 3 页");
