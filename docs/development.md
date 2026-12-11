@@ -50,6 +50,8 @@ npm.cmd run test:packaged-paperdesk -- --paperdesk-exe <已安装的纸间EXE> -
 
 ## 笔记互动演示
 
+工作台插件中的 `dialogue-engineering-notes` 把用户指定的多轮问答整理成主题知识卡和学习记录，并用单独的账本核对覆盖。有适合交互的公式或图时，可生成离线 HTML。共享批次中的 Markdown 通过待审接口提交，配套 HTML 单独交付。
+
 把 Markdown 和配套的 `*.interactive.html` 一起放入当前知识库的同一目录，在工作台点「刷新知识库」，打开笔记并点击正文的演示链接。例如 `[打开互动演示](./cascode.interactive.html)`。文件名含空格时可用 `%20`。正文应单独说明静态结论。
 
 桌面端按已保存的 Markdown 链接读取 UTF-8 附件，上限 2 MiB。演示在独立的临时会话中运行，可使用内联 HTML、CSS、JavaScript 和 SVG。知识库和桌面桥接对演示页隔离，链接只能读取笔记同目录的普通文件。网页和 Codex 面板可以阅读静态正文，点演示链接会提示到桌面端打开。移动文件时请让笔记和附件保持同目录。

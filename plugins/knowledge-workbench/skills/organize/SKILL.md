@@ -9,6 +9,8 @@ workbench_panel_read 和 workbench_panel_write 仅供原生组件使用，模型
 
 整理材料时先检查工作台状态。只处理用户指定的已共享批次；未指定时列出批次供用户选择，不能扩展到全库。
 
+用户明确要求把多轮问答整理成工程笔记、覆盖账本或离线交互页时，使用 [对话工程笔记](../dialogue-engineering-notes/SKILL.md)。共享批次沿用工作台的读取范围、来源标注和待审规则。配套 HTML 单独交付，与 Markdown 保持同目录。
+
 1. 读取批次清单并保留 inputHash、材料顺序和参考笔记的 path/hash。
    若批次含 researchProfile，采用它固定的 id/version/focus/instructions。模拟 IC 科研配置对应 [analog-ic-research](../analog-ic-research/SKILL.md)，仅按 focus 加载需要的参考；相同指令不要重复叠加。没有该字段的批次保持通用整理，不根据材料标题擅自开启科研配置。
 2. 逐项读取正文；有 nextOffset 时继续读取。有原图则实际读取图片，不以标题猜测图片内容。
