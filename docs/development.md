@@ -1,6 +1,6 @@
 # 开发与使用
 
-唯一源码工作区采用 Git 分支维护，面向通用多 Agent 协作（开发分支推荐使用 `feat/*`、`fix/*`、`refactor/*`、`docs/*` 等语义前缀）；临时资料在 `.local/` 或自动清理的系统临时目录，个人库和凭据不进入版本控制。Mac 日常仅保留 `/Applications/知识工作台.app` 一份正式安装，测试与打包验证完成后应及时清理 `release/`、`output/` 及 `.local/` 中的临时产物与旧日志，历史版本交由 GitHub 仓库追溯。
+唯一源码工作区采用 Git 分支维护，面向通用多 Agent 协作（开发分支推荐使用 `feat/*`、`fix/*`、`refactor/*`、`docs/*` 等语义前缀）；临时资料在 `.local/` 或自动清理的系统临时目录，个人库和凭据不进入版本控制。Mac 日常仅保留 `/Applications/萃思.app` 一份正式安装，测试与打包验证完成后应及时清理 `release/`、`output/` 及 `.local/` 中的临时产物与旧日志，历史版本交由 GitHub 仓库追溯。
 
 ```powershell
 npm.cmd ci
@@ -36,7 +36,7 @@ npm.cmd run test:packaged-paperdesk -- --paperdesk-exe <已安装的纸间EXE> -
 
 工作台设置里点击“准备本地插件”，按显示的两条命令添加本地市场与插件；开发环境可用 `npm.cmd run plugin:setup`。插件构建产物和运行配置分开，插件包中没有个人笔记或密钥。
 
-当前桌面版本为 `0.1.0-alpha.7`，配套插件为 `0.1.0-alpha.8`。插件注册了全局菜单和对话中的“打开知识工作台”入口。菜单打开原生 MCP Apps 面板；也可以在 Codex 新对话启用“知识工作台”，说“打开知识工作台”。面板复用桌面编辑器、笔记和四种皮肤，支持编辑、图片、收集箱及草稿审核。仅不支持原生面板的宿主才使用本机网页回退。旧对话可能缓存旧工具，安装后需要在新对话启用。
+当前桌面版本为 `0.1.0-alpha.8`，配套插件为 `0.1.0-alpha.9`。插件注册了全局菜单和对话中的“打开知识工作台”入口。菜单打开原生 MCP Apps 面板；也可以在 Codex 新对话启用“知识工作台”，说“打开知识工作台”。面板复用桌面编辑器、笔记和四种皮肤，支持编辑、图片、收集箱及草稿审核。仅不支持原生面板的宿主才使用本机网页回退。旧对话可能缓存旧工具，安装后需要在新对话启用。
 
 原生面板与可靠性优化要求桌面服务声明 `features.reliability >= 1` 和 `features.recovery >= 1`。发布版桌面 `alpha.3` 与插件 `alpha.4` 配套提供这些能力。历史 `alpha.2` 程序和 `alpha.3` 插件曾在本地整合后沿用原版本标签，因此不能仅靠旧标签判断内容；缺少功能契约时，新面板会提示更新服务并拒绝继续读写。安装当前桌面发布包后再准备插件；`plugin:install -- --installed-runtime` 只保留已安装运行时与 `launch.json`，不会升级桌面后端。
 
@@ -49,6 +49,8 @@ npm.cmd run test:packaged-paperdesk -- --paperdesk-exe <已安装的纸间EXE> -
 `test:panel` 使用系统临时合成库、真实 MCP stdio 和浏览器中的宿主协议测试页面，覆盖编辑重开、原图、公式、主题、用户发送、审核接受和冲突保护。默认用 Playwright Chromium，Windows 可设 `$env:KWB_TEST_BROWSER='msedge'`。它不等同于 Codex 桌面菜单实际点击验收。`test:codex-host` 另核对真实 app-server 获取到的原生资源和菜单元数据。实现依据：[官方 UI 文档](https://developers.openai.com/plugins/build/chatgpt-ui)、[工具可见性与资源元数据](https://developers.openai.com/plugins/reference)；Codex 菜单 `openai/ui.entrypoints` 沿用本机纸间已经使用的扩展字段。
 
 ## 笔记互动演示
+
+工作台插件中的 `dialogue-engineering-notes` 把用户指定的多轮问答整理成主题知识卡和学习记录，并用单独的账本核对覆盖。有适合交互的公式或图时，可生成离线 HTML。共享批次中的 Markdown 通过待审接口提交，配套 HTML 单独交付。
 
 把 Markdown 和配套的 `*.interactive.html` 一起放入当前知识库的同一目录，在工作台点「刷新知识库」，打开笔记并点击正文的演示链接。例如 `[打开互动演示](./cascode.interactive.html)`。文件名含空格时可用 `%20`。正文应单独说明静态结论。
 

@@ -44,7 +44,7 @@ export function requirePanelFeatures(status: {
   )
     throw Object.assign(
       new Error(
-        "桌面服务版本较旧，请先更新知识工作台桌面服务，再重新打开此面板。仅更新插件不会启用可靠性优化。",
+        "桌面服务版本较旧，请先更新萃思桌面服务，再重新打开此面板。仅更新插件不会启用可靠性优化。",
       ),
       { code: "SERVICE_UPGRADE_REQUIRED", status: 409 },
     );

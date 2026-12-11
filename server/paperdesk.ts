@@ -34,7 +34,7 @@ export class Paperdesk {
       storage.schema !== "paperdesk-knowledge/v1" ||
       typeof storage.vaultPath !== "string"
     )
-      throw new AppError("请更新纸间以启用知识工作台联动", 409);
+      throw new AppError("请更新纸间以启用萃思联动", 409);
     if (!this.samePath(storage.vaultPath, this.vault.root))
       throw new AppError(
         "纸间与工作台连接了不同的知识库，请选择同一个库",

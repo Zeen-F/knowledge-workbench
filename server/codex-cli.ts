@@ -433,3 +433,89 @@ export async function callCodexCli(
     fs.rmSync(directory, { recursive: true, force: true });
   }
 }
+
+export type NoteChatRunner = (params: {
+  workspace: string;
+  threadId?: string;
+  onThread: (id: string) => void;
+  requestId: string;
+  prompt: string;
+  images?: ModelImages;
+  options?: CodexOptions;
+  signal?: AbortSignal;
+  onDispatch: () => void;
+  onProgress: (progress: { turnId?: string; text: string }) => void;
+  onRetry: (retrying: boolean) => void;
+}) => Promise<string>;
+
+export const NOTE_CHAT_INSTRUCTIONS = [
+  "你是「萃思」笔记编辑器右侧栏的只读研究与写作助手。",
+  "你的职责是结合用户随本轮消息提供的当前笔记、笔记内附带的本地图片（如规格表、电路原理图、波形截图）、选中片段和可选关联参考笔记，直接回答疑问、解读图中参数与曲线、核对公式与推导、解释物理/电路直觉或给出可插入的段落草稿。",
+  "请严格遵守以下边界：",
+  "1. 只读回答：你没有修改本地文件或执行命令的权限，也不要声称已经改动了笔记文件；需要改写时给出清晰的 Markdown 片段（数学公式用 $...$ 或 $$...$$），由用户决定是否插入笔记或转入待审稿优化。",
+  "2. 图文忠实：本轮若附带了图片，直接识读图中真实文字、表格、坐标轴、符号和数值；看不清或被遮挡处明确说明，绝不猜测编造；明确区分「笔记/图片原文内容」与「你的补充推导或建议」。",
+  "3. 简洁聚焦：优先直接回答用户的问题，条理清晰；如果所附上下文被截断或缺少关键前提，明确指出缺失什么。",
+].join("\n");
+
+export const callCodexNoteChat: NoteChatRunner = async ({
+  workspace,
+  threadId,
+  onThread,
+  requestId,
+  prompt,
+  images = [],
+  options,
+  signal,
+  onDispatch,
+  onProgress,
+  onRetry,
+}) => {
+  const executable = cliExecutable();
+  if (!executable)
+    throw new AppError(
+      "未找到本机 Codex CLI，请先安装并登录 Codex 后再试。",
+      409,
+    );
+  signal?.throwIfAborted();
+  fs.mkdirSync(workspace, { recursive: true, mode: 0o700 });
+  const imageDir = images.length
+    ? fs.mkdtempSync(path.join(os.tmpdir(), "kwb-note-chat-img-"))
+    : undefined;
+  try {
+    const imagePaths = imageDir
+      ? images.map(({ data, mime }, index) => {
+          const extension =
+            mime === "image/jpeg"
+              ? "jpg"
+              : mime === "image/webp"
+                ? "webp"
+                : "png";
+          const image = path.join(imageDir, `image-${index + 1}.${extension}`);
+          fs.writeFileSync(image, Buffer.from(data, "base64"), { mode: 0o600 });
+          return image;
+        })
+      : [];
+    return await runCodexReview(
+      executable,
+      cliEnvironment(),
+      {
+        workspace,
+        threadId,
+        onThread,
+        live: {
+          requestId,
+          onDispatch,
+          onProgress,
+          onRetry,
+        },
+      },
+      NOTE_CHAT_INSTRUCTIONS,
+      prompt,
+      imagePaths,
+      options,
+      signal,
+    );
+  } finally {
+    if (imageDir) fs.rmSync(imageDir, { recursive: true, force: true });
+  }
+};

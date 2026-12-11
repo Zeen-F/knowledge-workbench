@@ -198,6 +198,27 @@ try {
   expect(readNote("仿真实验记录").split("---").at(-1).trim()).toBe(
     "# 仿真实验记录",
   );
+  const importSourcePath = path.join(testRoot, "外部导入测试.md");
+  fs.writeFileSync(
+    importSourcePath,
+    "# 外部导入差分对问答\n\n**问题：** 为什么需要尾电流源？\n",
+  );
+  await page.getByRole("button", { name: "导入 Markdown 文件", exact: true }).click();
+  const importDialog = page.getByRole("dialog", { name: "导入 Markdown 文件" });
+  await expect(
+    importDialog.getByRole("combobox", { name: "导入目标文件夹", exact: true }),
+  ).toHaveValue(folder);
+  await importDialog
+    .getByLabel("选择 Markdown 文件")
+    .setInputFiles(importSourcePath);
+  await importDialog
+    .getByRole("combobox", { name: "导入目标文件夹", exact: true })
+    .selectOption(nestedFolder);
+  await importDialog.getByRole("button", { name: "导入并打开" }).click();
+  await expect(workspace).toHaveValue(nestedFolder);
+  await expect(row("外部导入差分对问答")).toBeVisible();
+  await expect(page.getByLabel("笔记编辑器")).toContainText("为什么需要尾电流源？");
+  await workspace.selectOption(folder);
   await page.getByLabel("搜索知识库").fill("电路学习记录");
   await expect(noteList).toContainText("没有找到匹配笔记");
   await workspace.selectOption("");
@@ -285,13 +306,13 @@ try {
   await page.getByRole("button", { name: "刷新知识库" }).click();
   await expect(row("跨导随记")).toBeVisible();
   await row("跨导随记").click({ button: "right" });
-  await page.getByRole("menuitem", { name: "交给 Codex 优化" }).click();
-  const optimization = page.getByRole("dialog", { name: "交给 Codex 优化" });
+  await page.getByRole("menuitem", { name: "AI 优化笔记" }).click();
+  const optimization = page.getByRole("dialog", { name: "AI 优化笔记" });
   const codex = optimization.getByRole("group", { name: "Codex CLI 运行设置" });
   await expect(codex.getByLabel("思考强度")).toBeEnabled({ timeout: 15000 });
   await codex.getByLabel("思考强度").selectOption("");
   const fast = codex.getByRole("checkbox", { name: "Fast 模式" });
-  if (await fast.isEnabled()) await fast.uncheck();
+  if ((await fast.count()) && (await fast.isEnabled())) await fast.uncheck();
   const suggested = optimization.getByRole("checkbox", { name: /^跨导参考/ });
   await expect(suggested).toBeChecked();
   await expect(
@@ -309,7 +330,7 @@ try {
   await expect(sendPreview).toContainText("原有观察");
   await expect(sendPreview).toContainText("仿真实验记录");
   await expect(sendPreview).toContainText("笔记里的批注与问题（1）");
-  await expect(sendPreview).toContainText("Fast 关闭");
+  await expect(sendPreview).not.toContainText("Fast 开启");
   await sendPreview.getByText("随正文交接的图片（1）", { exact: true }).click();
   await expect(
     sendPreview.getByRole("img", { name: /正文第.*行的图片/ }),
@@ -327,6 +348,26 @@ try {
       (job) => job.snapshot.noteRevision,
     ),
   ).toBe(false);
+  checkpoint("sidebar-note-chat-ipc");
+  await row("跨导随记").click();
+  await expect(page.getByLabel("笔记编辑器")).toBeVisible();
+  if (!(await page.locator(".context-panel").isVisible())) {
+    await page.getByRole("button", { name: "切换信息侧栏" }).click();
+  }
+  await page.getByRole("tab", { name: "AI", exact: true }).click();
+  await expect(page.locator(".note-chat-panel")).toBeVisible();
+  await expect(page.locator(".note-chat-error")).toHaveCount(0);
+  await page.getByRole("button", { name: "预览将发送的上下文" }).click();
+  await expect(page.locator(".note-chat-preview")).toContainText("跨导随记");
+  await expect(page.locator(".note-chat-preview")).toContainText(
+    "随笔记附带图片（1）",
+  );
+  await page.getByRole("button", { name: "关闭上下文预览" }).click();
+  await page.getByRole("button", { name: "新对话", exact: true }).click();
+  await expect(page.locator(".note-chat-error")).toHaveCount(0);
+  await page.getByRole("button", { name: "删除当前对话" }).click();
+  await expect(page.locator(".note-chat-error")).toHaveCount(0);
+  await page.getByRole("tab", { name: "脉络", exact: true }).click();
   checkpoint("image-ime-composition");
   const examples = [
     ["内嵌图片拼音", `![[${assetPath}]]`],
@@ -659,7 +700,7 @@ try {
       arguments: {},
     });
     expect(opened.isError).not.toBe(true);
-    expect((await pluginClient.listTools()).tools).toHaveLength(9);
+    expect((await pluginClient.listTools()).tools).toHaveLength(10);
   } finally {
     await pluginClient.close();
   }

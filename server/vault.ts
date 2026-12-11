@@ -8,6 +8,7 @@ import {
   localLinkTarget,
   PARENT_NOTE_LABEL,
 } from "../shared/note-links.ts";
+import { uncoloredHeading } from "../shared/note-outline.ts";
 import { findParentBacklink } from "../shared/markdown-links.ts";
 import {
   inFolder,
@@ -1235,6 +1236,71 @@ export class Vault {
       this.newNoteContent(title, noteType, id, content),
       true,
     );
+    return this.index(relative);
+  }
+  importMarkdown(input: {
+    filename: string;
+    content: string;
+    title?: string;
+    folder?: string;
+    noteType?: string;
+  }) {
+    if (!/\.(md|markdown|txt)$/i.test(input.filename.trim()))
+      throw new AppError(
+        "目前仅支持导入 Markdown（.md / .markdown）或纯文本（.txt）文件",
+      );
+    const targetFolder = input.folder || this.managed;
+    this.existingNoteFolder(targetFolder);
+    const normalized = input.content
+      .replace(/^\uFEFF/, "")
+      .replace(/\r\n/g, "\n");
+    const parsed = parseMarkdown(normalized, false);
+    const sanitizeTitle = (raw: string) =>
+      raw
+        .replace(/[\r\n]+/g, " ")
+        .trim()
+        .slice(0, 200);
+    const filenameStem = path
+      .basename(input.filename.replace(/\\/g, "/"))
+      .replace(/\.(md|markdown|txt)$/i, "");
+    const heading = parsed.body.match(/^#\s+(.+)$/m)?.[1];
+    const frontmatterTitle =
+      !parsed.error &&
+      parsed.frontmatter &&
+      (typeof parsed.metadata.title === "string" ||
+        typeof parsed.metadata.title === "number")
+        ? sanitizeTitle(String(parsed.metadata.title))
+        : "";
+    const resolvedTitle =
+      sanitizeTitle(input.title || "") ||
+      frontmatterTitle ||
+      (heading ? sanitizeTitle(uncoloredHeading(heading)) : "") ||
+      sanitizeTitle(filenameStem) ||
+      "导入笔记";
+    const id = randomUUID();
+    const noteType = input.noteType || "note";
+    const relative = this.newNotePath(
+      resolvedTitle,
+      id.slice(0, 8),
+      targetFolder,
+    );
+    const finalContent =
+      !parsed.error && parsed.frontmatter
+        ? formatMarkdown(
+            {
+              ...parsed.metadata,
+              title: resolvedTitle,
+              note_type: parsed.metadata.note_type || noteType,
+              domain: parsed.metadata.domain || "shared",
+              status: parsed.metadata.status || "working",
+              source: parsed.metadata.source ?? [],
+              tags: parsed.metadata.tags ?? [],
+              kb_id: id,
+            },
+            parsed.body,
+          )
+        : this.newNoteContent(resolvedTitle, noteType, id, normalized);
+    atomicWrite(this.absolute(relative), finalContent, true);
     return this.index(relative);
   }
   prepareChildNote(

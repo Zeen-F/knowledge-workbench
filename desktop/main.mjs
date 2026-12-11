@@ -36,7 +36,7 @@ const profileDir = path.resolve(
 fs.mkdirSync(profileDir, { recursive: true });
 app.setPath("userData", profileDir);
 const appName =
-  process.platform === "darwin" ? "知识工作台" : "Knowledge Workbench";
+  process.platform === "darwin" ? "萃思" : "Distillory";
 app.setName(appName);
 const rendererUrl = (baseUrl) => baseUrl;
 let window,
@@ -121,7 +121,7 @@ async function start(vaultDir) {
     : readPreferences().port;
   await stopService();
   const child = utilityProcess.fork(path.join(root, "build/service.cjs"), [], {
-    serviceName: "Knowledge Workbench files",
+    serviceName: "Distillory files",
     stdio: "pipe",
   });
   worker = child;
@@ -312,7 +312,7 @@ async function captureForTask(taskId) {
   if (!service?.vaultId) throw new Error("请先选择知识库");
   captureTaskId = taskId;
   const permissionMessage =
-    "请在系统设置 → 隐私与安全性 → 屏幕与系统音频录制中允许 Knowledge Workbench 录制屏幕，然后退出并重新打开应用。开发模式请允许 Electron。";
+    "请在系统设置 → 隐私与安全性 → 屏幕与系统音频录制中允许 萃思（Distillory）录制屏幕，然后退出并重新打开应用。开发模式请允许 Electron。";
   if (
     process.platform === "darwin" &&
     ["denied", "restricted"].includes(
@@ -421,10 +421,10 @@ ipcMain.handle("capture:select", async (event, rect) => {
   }
 });
 const routes = {
-  GET: /^\/(status|notes|folders(?:\/trash)?|note|history|relations|resolve-link|collection-tasks|captures|jobs|codex\/conversation|proposals|settings|settings\/codex-cli|paperdesk\/source)(?:\?.*)?$/,
-  POST: /^\/(refresh|notes|folders(?:\/(rename|trash|restore))?|note\/(move|title|trash|restore|optimize|optimize\/preview)|history\/restore|assets|collection-tasks|collection-tasks\/state|captures|captures\/(trash|restore)|jobs|jobs\/preview|jobs\/[^/]+\/(run|pause|share)|proposals\/[^/]+\/(accept|reject|rebase|continue)|settings\/provider\/test)$/,
-  PUT: /^\/(note|draft|settings\/(provider|paperdesk|appearance|codex-cli)|proposals\/[^/]+)$/,
-  DELETE: /^\/draft$/,
+  GET: /^\/(status|notes|folders(?:\/trash)?|note|note-chat\/sessions(?:\/[^/?]+)?|history|relations|resolve-link|collection-tasks|captures|jobs|codex\/conversation|proposals|settings|settings\/codex-cli|settings\/antigravity-cli|paperdesk\/source)(?:\?.*)?$/,
+  POST: /^\/(refresh|notes(?:\/import)?|folders(?:\/(rename|trash|restore))?|note\/(move|title|trash|restore|optimize|optimize\/preview)|note-chat\/(context|sessions|sessions\/[^/]+\/(turns|stop))|history\/restore|assets|collection-tasks|collection-tasks\/state|captures|captures\/(document|trash|restore)|jobs|jobs\/preview|jobs\/[^/]+\/(run|pause|share)|proposals\/[^/]+\/(accept|reject|rebase|continue)|settings\/provider\/test)$/,
+  PUT: /^\/(note|draft|settings\/(provider|paperdesk|appearance|codex-cli|antigravity-cli)|proposals\/[^/]+)$/,
+  DELETE: /^\/(draft|note-chat\/sessions\/[^/]+)$/,
 };
 ipcMain.handle("workbench:request", async (event, input) => {
   try {
@@ -459,6 +459,18 @@ ipcMain.handle("workbench:request", async (event, input) => {
           generation === interactiveOpenGeneration
         )
           await openInteractivePreview(window, html);
+      } else if (route === "/asset/open") {
+        const assetPath = body?.path;
+        if (typeof assetPath !== "string" || !assetPath)
+          throw new Error("附件路径无效");
+        const { filePath } = await request(
+          "GET",
+          "/assets/local-path?" + new URLSearchParams({ path: assetPath }),
+        );
+        if (typeof filePath !== "string" || !filePath)
+          throw new Error("找不到本地 PDF 文件");
+        const errorMessage = await shell.openPath(filePath);
+        if (errorMessage) throw new Error(errorMessage);
       } else if (route === "/external") {
         const u = new URL(body.url);
         if (
@@ -540,13 +552,14 @@ else {
         minHeight: 640,
         show: false,
         backgroundColor: "#fbfbf9",
-        title: "Knowledge Workbench · 知识工作台",
+        title: "萃思 · Distillory",
         webPreferences: {
           preload: path.join(root, "desktop/preload.cjs"),
           contextIsolation: true,
           sandbox: true,
           nodeIntegration: false,
           spellcheck: false,
+          plugins: true,
         },
       });
       window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
@@ -603,8 +616,8 @@ else {
 
     })
     .catch(async (error) => {
-      console.error("Knowledge Workbench startup failed:", error);
-      dialog.showErrorBox("知识工作台未能启动", error.message);
+      console.error("Distillory startup failed:", error);
+      dialog.showErrorBox("萃思未能启动", error.message);
       closing = true;
       await stopService();
       app.quit();

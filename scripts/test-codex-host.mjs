@@ -155,7 +155,7 @@ try {
   );
   const descriptors = Object.values(server.tools || {});
   const openTool = descriptors.find((t) => t.name === "workbench_open");
-  assert.equal(openTool?.title, "打开知识工作台");
+  assert.equal(openTool?.title, "打开萃思");
   assert.equal(
     openTool?._meta?.ui?.resourceUri,
     "ui://knowledge-workbench/panel-v1.html",

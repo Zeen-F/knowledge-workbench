@@ -195,12 +195,12 @@ export function registerPanel(
     },
     "openai/ui": { availableDisplayModes: ["inline", "fullscreen"] },
     "openai/widgetDescription":
-      "知识工作台：编辑笔记、收集学习材料并审核草稿。浏览内容不会自动共享给模型。",
+      "萃思（Distillory）：编辑笔记、收集学习材料并审核草稿。浏览内容不会自动共享给模型。",
   };
   server.registerResource(
     "knowledge_workbench_panel",
     PANEL_RESOURCE,
-    { title: "知识工作台", mimeType, _meta: meta },
+    { title: "萃思", mimeType, _meta: meta },
     async () => ({
       contents: [
         {

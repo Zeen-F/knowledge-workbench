@@ -1,6 +1,6 @@
 # 实施和验收记录
 
-桌面版本：0.1.0-alpha.7（`main` 主干含文件夹工作区、离线互动演示与构建产物瘦身）；配套插件版本：0.1.0-alpha.8；最新记录日期：2026-12-06。定位为可运行的早期预览，尚未完成全部真实资料验收。公开安装包与构建验证以 [Releases](https://github.com/Zeen-F/knowledge-workbench/releases) 和对应提交的 Actions 结果为准；以下各阶段记录保留当时的验证边界。
+桌面版本：0.1.0-alpha.8；配套插件版本：0.1.0-alpha.9；最新记录日期：2026-12-11。定位为可运行的早期预览，尚未完成全部真实资料验收。公开安装包与构建验证以 [Releases](https://github.com/Zeen-F/knowledge-workbench/releases) 和对应提交的 Actions 结果为准；以下各阶段记录保留当时的验证边界。
 
 ## 已实现
 

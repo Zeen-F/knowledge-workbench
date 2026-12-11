@@ -45,6 +45,7 @@ import type {
   CodexCliStatus,
   CodexReviewAnchor,
   Job,
+  LocalAiEngine,
   NoteSummary,
   Proposal,
 } from "../shared/contracts";
@@ -77,10 +78,12 @@ import {
   writeReviewFeedback,
   enqueueOpinion,
 } from "./review-feedback";
+import { interactiveAttachmentName } from "../shared/interactive-attachments";
 import { noteOutline } from "../shared/note-outline";
 import { MaterialContent, SnapshotText } from "./MaterialContent";
 import {
   filterMaterials,
+  isImageAsset,
   materialKindLabel,
   reviewEvidence,
   type MaterialKind,
@@ -203,6 +206,7 @@ type Common = {
 
 const executorLabels: Record<BatchExecutor, string> = {
   "codex-cli": "本机 Codex CLI",
+  "antigravity-cli": "本机 Antigravity CLI",
   api: "模型 API",
   codex: "Codex 对话",
 };
@@ -213,7 +217,19 @@ export const codexCliLabels: Record<CodexCliStatus | "checking", string> = {
   "signed-out": "本机 Codex CLI 尚未登录。可先登录，或改用模型 API。",
   unavailable: "暂时无法确认本机 Codex CLI 登录。可重试，或改用模型 API。",
 };
-export function useCodexCliStatus(enabled: boolean, includeCatalog = false) {
+export const antigravityCliLabels: Record<CodexCliStatus | "checking", string> =
+  {
+    checking: "正在检查本机 Antigravity CLI…",
+    ready: "已检测到本机 Antigravity CLI 可用。",
+    missing: "未找到本机 Antigravity CLI（agy），可安装后使用或切换 Codex。",
+    "signed-out": "本机 Antigravity CLI 尚未登录，请先登录后再试。",
+    unavailable: "暂时无法确认本机 Antigravity CLI 状态，可重试或切换 Codex。",
+  };
+export function useAiCliStatus(
+  engine: LocalAiEngine,
+  enabled: boolean,
+  includeCatalog = false,
+) {
   const [connection, setConnection] = useState<{
     status: CodexCliStatus | "checking";
     catalog?: CodexCatalog;
@@ -224,10 +240,15 @@ export function useCodexCliStatus(enabled: boolean, includeCatalog = false) {
     if (!enabled) return;
     let current = true;
     setConnection((previous) => ({ ...previous, status: "checking" }));
-    void api<typeof connection>(
-      "GET",
-      "/settings/codex-cli" + (includeCatalog ? "?catalog=1" : ""),
-    )
+    const endpoint =
+      engine === "antigravity-cli"
+        ? "/settings/antigravity-cli"
+        : "/settings/codex-cli";
+    const params = new URLSearchParams();
+    if (includeCatalog) params.set("catalog", "1");
+    if (check > 0) params.set("refresh", "1");
+    const qs = params.toString();
+    void api<typeof connection>("GET", endpoint + (qs ? "?" + qs : ""))
       .then((result) => {
         if (current) setConnection(result);
       })
@@ -238,7 +259,7 @@ export function useCodexCliStatus(enabled: boolean, includeCatalog = false) {
     return () => {
       current = false;
     };
-  }, [enabled, includeCatalog, check]);
+  }, [engine, enabled, includeCatalog, check]);
   return {
     state: connection.status,
     catalog: connection.catalog,
@@ -248,6 +269,9 @@ export function useCodexCliStatus(enabled: boolean, includeCatalog = false) {
       defaultCodexOptions,
     recheck: () => setCheck((value) => value + 1),
   };
+}
+export function useCodexCliStatus(enabled: boolean, includeCatalog = false) {
+  return useAiCliStatus("codex-cli", enabled, includeCatalog);
 }
 
 export function Inbox({
@@ -292,7 +316,10 @@ export function Inbox({
     [references, setReferences] = useState<string[]>([]),
     [busy, setBusy] = useState(false);
   const [deleteTargets, setDeleteTargets] = useState<Capture[]>([]);
-  const cli = useCodexCliStatus(batch && capabilities.codexCli, true);
+  const isLocalCli = executor === "codex-cli" || executor === "antigravity-cli";
+  const localEngine: LocalAiEngine =
+    executor === "antigravity-cli" ? "antigravity-cli" : "codex-cli";
+  const cli = useAiCliStatus(localEngine, batch && isLocalCli, true);
   const [pickedCodex, setPickedCodex] = useState<CodexOptions>();
   const codexOptions = pickedCodex ?? cli.defaults;
   useEffect(() => {
@@ -320,7 +347,7 @@ export function Inbox({
     selected,
     references,
     executor,
-    codexOptions: executor === "codex-cli" ? codexOptions : undefined,
+    codexOptions: isLocalCli ? codexOptions : undefined,
     instruction,
     researchSelection,
   });
@@ -347,7 +374,7 @@ export function Inbox({
     setResearchSelection(selection);
   }
   const batchPrompt = (id: string) =>
-    `请使用知识工作台插件处理共享批次 ${id}。先读取批次；若含 researchProfile，按该批固定版本和 focus 整理，不改用其他配置。读取指定批次和其中图片，保持材料顺序；保留来源、适用条件、原始想法和待核对项。通过提交草稿工具返回结果，正式笔记由我在软件中审核。`;
+    `请使用萃思插件处理共享批次 ${id}。先读取批次；若含 researchProfile，按该批固定版本和 focus 整理，不改用其他配置。读取指定批次和其中图片，保持材料顺序；保留来源、适用条件、原始想法和待核对项。通过提交草稿工具返回结果，正式笔记由我在软件中审核。`;
   async function sendBatch(id: string) {
     if (sending.current.has(id) || !window.workbench?.sendToCodex) return;
     sending.current.add(id);
@@ -365,6 +392,7 @@ export function Inbox({
     }
   }
   const fileInput = useRef<HTMLInputElement>(null);
+  const docInput = useRef<HTMLInputElement>(null);
   const input = useRef<Input>(
     initial || { title: "", thought: "", requestId: crypto.randomUUID() },
   );
@@ -412,6 +440,7 @@ export function Inbox({
     return () => window.removeEventListener("beforeunload", protect);
   }, []);
   const importFiles = async (files: File[]) => {
+    if (!files.length) return;
     setBusy(true);
     try {
       for (const f of files) {
@@ -424,6 +453,32 @@ export function Inbox({
       }
       await refresh();
       notify(`已收集 ${files.length} 张图片`);
+    } catch (e) {
+      notify((e as Error).message, true);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const isDocFile = (file: File) =>
+    /\.(md|markdown|txt|pdf)$/i.test(file.name) ||
+    file.type === "application/pdf" ||
+    file.type === "text/markdown" ||
+    file.type === "text/plain";
+  const importDocuments = async (files: File[]) => {
+    if (!files.length) return;
+    setBusy(true);
+    try {
+      for (const f of files) {
+        await api("POST", "/captures/document", {
+          taskId,
+          title: f.name.replace(/\.[^.]+$/, ""),
+          filename: f.name,
+          data: await fileData(f),
+          note: "",
+        });
+      }
+      await refresh();
+      notify(`已导入 ${files.length} 份文档`);
     } catch (e) {
       notify((e as Error).message, true);
     } finally {
@@ -524,7 +579,7 @@ export function Inbox({
         sourceIds: selected,
         referencePaths: references,
         executor,
-        codexOptions: executor === "codex-cli" ? codexOptions : undefined,
+        codexOptions: isLocalCli ? codexOptions : undefined,
         instruction,
         researchSelection,
       });
@@ -546,7 +601,7 @@ export function Inbox({
         sourceIds: selected,
         referencePaths: references,
         executor,
-        codexOptions: executor === "codex-cli" ? codexOptions : undefined,
+        codexOptions: isLocalCli ? codexOptions : undefined,
         instruction,
         researchSelection,
         expectedPreviewHash: preview.previewHash,
@@ -576,9 +631,13 @@ export function Inbox({
       }}
       onDrop={(e) => {
         e.preventDefault();
-        void importFiles(
-          [...e.dataTransfer.files].filter((f) => f.type.startsWith("image/")),
+        const dropped = [...e.dataTransfer.files];
+        const images = dropped.filter((f) => f.type.startsWith("image/"));
+        const docs = dropped.filter(
+          (f) => !f.type.startsWith("image/") && isDocFile(f),
         );
+        if (images.length) void importFiles(images);
+        if (docs.length) void importDocuments(docs);
       }}
       onPaste={(e) => {
         const files = [...e.clipboardData.files].filter((f) =>
@@ -654,6 +713,23 @@ export function Inbox({
           hidden
           onChange={(e) => {
             void importFiles([...(e.target.files || [])]);
+            e.target.value = "";
+          }}
+        />
+        <button onClick={() => docInput.current?.click()} disabled={busy}>
+          <FilePlus2 size={21} />
+          <span>
+            导入文档<small>支持 .md / .pdf · 自动剥离内嵌图</small>
+          </span>
+        </button>
+        <input
+          ref={docInput}
+          type="file"
+          multiple
+          accept=".md,.markdown,.txt,.pdf,text/markdown,text/plain,application/pdf"
+          hidden
+          onChange={(e) => {
+            void importDocuments([...(e.target.files || [])]);
             e.target.value = "";
           }}
         />
@@ -757,6 +833,8 @@ export function Inbox({
           <option value="all">全部类型</option>
           <option value="paperdesk">来自纸间</option>
           <option value="image">截图与图片</option>
+          <option value="markdown">Markdown 文档</option>
+          <option value="pdf">PDF 文档</option>
           <option value="text">手写想法</option>
         </select>
         <button
@@ -798,8 +876,23 @@ export function Inbox({
                 aria-label={`预览 ${c.ref.title}`}
                 onClick={() => setPreviewId(c.id)}
               >
-                {c.ref.assetPath ? (
-                  <img src={assetUrl(c.ref.assetPath)} alt={c.ref.title} />
+                {isImageAsset(c.ref) ? (
+                  <img src={assetUrl(c.ref.assetPath!)} alt={c.ref.title} />
+                ) : c.ref.document ? (
+                  <div className="text-preview">
+                    <strong>{materialKindLabel(c.ref.kind)}</strong>
+                    {" · "}
+                    {c.ref.document.originalName}
+                    {c.ref.document.turns
+                      ? ` · ${c.ref.document.turns} 轮`
+                      : ""}
+                    {c.ref.document.embeddedFigures
+                      ? ` · ${c.ref.document.embeddedFigures} 图`
+                      : ""}
+                    {c.ref.document.pageCount
+                      ? ` · 约 ${c.ref.document.pageCount} 页`
+                      : ""}
+                  </div>
                 ) : (
                   <div className="text-preview">
                     {c.text.split("## 我当时的想法").at(-1)?.slice(0, 120)}
@@ -1005,25 +1098,42 @@ export function Inbox({
             <select
               value={executor}
               disabled={busy}
-              onChange={(e) => setExecutor(e.target.value as BatchExecutor)}
+              onChange={(e) => {
+                setPickedCodex(undefined);
+                setExecutor(e.target.value as BatchExecutor);
+              }}
             >
               {capabilities.codexCli && (
                 <option value="codex-cli">本机 Codex CLI（首选）</option>
+              )}
+              {capabilities.antigravityCli && (
+                <option value="antigravity-cli">本机 Antigravity CLI</option>
               )}
               <option value="api">模型 API（备用）</option>
               <option value="codex">在 Codex 对话中发起</option>
             </select>
           </label>
-          {executor === "codex-cli" && (
+          {isLocalCli && (
             <>
               <CodexOptionsFields
+                title={
+                  localEngine === "antigravity-cli"
+                    ? "Antigravity CLI 运行设置"
+                    : "Codex CLI 运行设置"
+                }
                 catalog={cli.catalog}
                 value={codexOptions}
                 disabled={busy || cli.state === "checking"}
                 onChange={setPickedCodex}
               />
               <div className="executor-status">
-                <span role="status">{codexCliLabels[cli.state]}</span>
+                <span role="status">
+                  {
+                    (localEngine === "antigravity-cli"
+                      ? antigravityCliLabels
+                      : codexCliLabels)[cli.state]
+                  }
+                </span>
                 {cli.state !== "checking" && cli.state !== "ready" && (
                   <button className="secondary" onClick={cli.recheck}>
                     重新检查
@@ -1131,7 +1241,7 @@ export function Inbox({
                 只交付下方快照和所列图片。预览不会发送给模型；结果仍需你审核。任何输入变化都需重新预览。
               </p>
               {preview.sources
-                .filter((source) => source.ref.assetPath)
+                .filter((source) => isImageAsset(source.ref))
                 .map((source) => (
                   <figure key={source.id}>
                     <img
@@ -1166,9 +1276,7 @@ export function Inbox({
             <button
               className="primary"
               onClick={() => void (preview ? start() : preparePreview())}
-              disabled={
-                busy || (executor === "codex-cli" && cli.state !== "ready")
-              }
+              disabled={busy || (isLocalCli && cli.state !== "ready")}
             >
               {busy
                 ? "正在准备…"
@@ -1178,7 +1286,9 @@ export function Inbox({
                     ? "确认共享给 Codex"
                     : executor === "codex-cli"
                       ? "交给本机 Codex 整理"
-                      : "确认发送并生成草稿"}
+                      : executor === "antigravity-cli"
+                        ? "交给本机 Antigravity 整理"
+                        : "确认发送并生成草稿"}
             </button>
           </footer>
         </Modal>
@@ -1217,6 +1327,7 @@ function ResearchHints({
 
 export function Review({
   vaultId,
+  capabilities = {},
   proposals,
   jobs,
   folders,
@@ -1227,6 +1338,7 @@ export function Review({
   refresh,
 }: {
   vaultId: string;
+  capabilities?: Record<string, boolean>;
   proposals: Proposal[];
   jobs: Job[];
   folders: NoteFolders;
@@ -1259,6 +1371,10 @@ export function Review({
   >({});
   const compareOnOpen = useRef("");
   const [childPreview, setChildPreview] = useState<ChildNoteDraft | null>(null);
+  const [pdfPreview, setPdfPreview] = useState<{
+    assetPath: string;
+    title: string;
+  } | null>(null);
   const [destinations, setDestinations] = useState<Record<string, string>>({});
   const reviewEditor = useRef<EditorHandle>(null);
   const reviewOutline = useMemo(
@@ -1278,9 +1394,59 @@ export function Review({
   const evidence = proposal ? reviewEvidence(proposal, job) : null;
   const revision = job?.snapshot.noteRevision;
   const previous = job?.snapshot.codexFollowUp?.base;
-  const inlineChat = job?.executor === "codex-cli";
+  const hasCodex = Boolean(capabilities.codexCli);
+  const hasAntigravity = Boolean(capabilities.antigravityCli);
+  const availableEngines: LocalAiEngine[] = [
+    ...(hasCodex ? (["codex-cli"] as const) : []),
+    ...(hasAntigravity ? (["antigravity-cli"] as const) : []),
+  ];
+  const defaultEngine: LocalAiEngine =
+    job?.executor === "antigravity-cli" && hasAntigravity
+      ? "antigravity-cli"
+      : hasCodex
+        ? "codex-cli"
+        : "antigravity-cli";
+  const [pickedEngine, setPickedEngine] = useState<LocalAiEngine | null>(null);
+  const reviewEngine = pickedEngine ?? defaultEngine;
+  const inlineChat = Boolean(proposal && availableEngines.length > 0);
   const expandedChat = inlineChat && showChat;
-  const cli = useCodexCliStatus(expandedChat, true);
+  const codexCli = useAiCliStatus("codex-cli", expandedChat && hasCodex, true);
+  const agyCli = useAiCliStatus(
+    "antigravity-cli",
+    expandedChat && hasAntigravity,
+    true,
+  );
+  useEffect(() => {
+    setPickedEngine(null);
+  }, [proposal?.id]);
+  useEffect(() => {
+    if (pickedEngine || !expandedChat || availableEngines.length < 2) return;
+    if (
+      defaultEngine === "codex-cli" &&
+      codexCli.state !== "checking" &&
+      codexCli.state !== "ready" &&
+      agyCli.state === "ready"
+    ) {
+      setPickedEngine("antigravity-cli");
+    } else if (
+      defaultEngine === "antigravity-cli" &&
+      agyCli.state !== "checking" &&
+      agyCli.state !== "ready" &&
+      codexCli.state === "ready"
+    ) {
+      setPickedEngine("codex-cli");
+    }
+  }, [
+    pickedEngine,
+    expandedChat,
+    availableEngines.length,
+    defaultEngine,
+    codexCli.state,
+    agyCli.state,
+  ]);
+  const cli = reviewEngine === "antigravity-cli" ? agyCli : codexCli;
+  const activeCliLabels =
+    reviewEngine === "antigravity-cli" ? antigravityCliLabels : codexCliLabels;
   const lockedDraft = Boolean(
     proposal?.unavailable || proposal?.revising || proposal?.supersededBy,
   );
@@ -1570,7 +1736,7 @@ export function Review({
   };
   const continueDraft = async (message: ReviewMessage) => {
     if (!proposal || !canContinue || locked.current)
-      throw new Error("当前稿件暂时无法交给 Codex。");
+      throw new Error("当前稿件暂时无法交给 AI。");
     locked.current = true;
     setBusy(true);
     try {
@@ -1594,13 +1760,17 @@ export function Review({
           <p>对照原始材料，保留你认可的部分，再放入知识库。</p>
         </div>
         <div className="review-heading-actions">
-          {jobs.some((item) => item.executor === "codex-cli") && (
+          {jobs.some(
+            (item) =>
+              item.executor === "codex-cli" ||
+              item.executor === "antigravity-cli",
+          ) && (
             <button
               className="secondary"
               disabled={busy}
               onClick={() => setConversation(true)}
             >
-              Codex 对话记录
+              AI 对话记录
             </button>
           )}
           <span className="count-badge">{pending.length} 份待审</span>
@@ -1680,7 +1850,7 @@ export function Review({
                 aria-pressed={narrowChat}
                 onClick={() => setNarrowChat(true)}
               >
-                Codex 对话
+                AI 审稿交互
               </button>
             </div>
           )}
@@ -1693,14 +1863,41 @@ export function Review({
           >
             <aside className="source-review">
               {expandedChat && (
-                <button
-                  className="text-button review-sources-toggle"
-                  type="button"
-                  aria-expanded={showSources}
-                  onClick={() => setShowSources((value) => !value)}
-                >
-                  {showSources ? "收起审核依据" : "展开审核依据"}
-                </button>
+                <div className="review-sources-bar">
+                  <button
+                    className="text-button review-sources-toggle"
+                    type="button"
+                    aria-expanded={showSources}
+                    onClick={() => setShowSources((value) => !value)}
+                  >
+                    {showSources ? "收起审核依据" : "展开审核依据"}
+                  </button>
+                  {!showSources &&
+                    evidence?.sources
+                      .filter(
+                        (source) =>
+                          source.ref.kind === "pdf" && source.ref.assetPath,
+                      )
+                      .map((source) => (
+                        <button
+                          key={source.id}
+                          type="button"
+                          className="text-button review-quick-pdf-btn"
+                          onClick={() =>
+                            setPdfPreview({
+                              assetPath: source.ref.assetPath!,
+                              title:
+                                source.ref.document?.originalName ||
+                                source.ref.title,
+                            })
+                          }
+                        >
+                          预览 PDF ·{" "}
+                          {source.ref.document?.originalName ||
+                            source.ref.title}
+                        </button>
+                      ))}
+                </div>
               )}
               <div hidden={expandedChat && !showSources}>
                 <p className="muted">
@@ -1751,7 +1948,9 @@ export function Review({
                   <details
                     className="evidence-item"
                     key={`${proposal.id}:${source.id}`}
-                    open
+                    open={
+                      source.ref.kind === "pdf" || source.text.length <= 1400
+                    }
                   >
                     <summary>
                       <span>
@@ -1759,7 +1958,13 @@ export function Review({
                       </span>
                       <small>{materialKindLabel(source.ref.kind)}</small>
                     </summary>
-                    <MaterialContent capture={source} />
+                    <MaterialContent
+                      capture={source}
+                      compact
+                      onPreviewPdf={(assetPath, title) =>
+                        setPdfPreview({ assetPath, title })
+                      }
+                    />
                     <button
                       className="text-button"
                       disabled={busy}
@@ -1899,7 +2104,7 @@ export function Review({
                       className="text-button"
                       onClick={() => setShowChat(true)}
                     >
-                      <MessageSquare size={14} /> Codex 对话
+                      <MessageSquare size={14} /> AI 审稿交互
                     </button>
                   )}
                   {canContinue && !diff && (
@@ -2004,6 +2209,14 @@ export function Review({
                         (entry) => "child-note:" + entry.key === href,
                       );
                       if (child) setChildPreview(child);
+                    } else if (interactiveAttachmentName(href)) {
+                      if (!window.workbench?.openInteractive) {
+                        notify("请在桌面版萃思独立窗口打开互动演示", true);
+                        return;
+                      }
+                      void window.workbench
+                        .openInteractive(proposal.path, href)
+                        .catch((error: Error) => notify(error.message, true));
                     }
                   }}
                 />
@@ -2087,12 +2300,18 @@ export function Review({
                     onOpenDraft: (draftId) => openDraft(draftId, true),
                     onSend: continueDraft,
                     onClose: () => setShowChat(false),
-                    options: job.snapshot.codexOptions ?? cli.defaults,
+                    engine: reviewEngine,
+                    availableEngines,
+                    onEngineChange: (next) => setPickedEngine(next),
+                    options:
+                      job.executor === reviewEngine && job.snapshot.codexOptions
+                        ? job.snapshot.codexOptions
+                        : cli.defaults,
                     catalog: cli.catalog,
                     connection: {
                       ready: cli.state === "ready",
                       checking: cli.state === "checking",
-                      label: codexCliLabels[cli.state],
+                      label: activeCliLabels[cli.state],
                       recheck: cli.recheck,
                     },
                     disabled: !canContinue || busy,
@@ -2106,13 +2325,46 @@ export function Review({
       )}
       {conversation && (
         <Modal
-          title="Codex 对话记录"
+          title="AI 对话记录"
           wide
           onClose={() => {
             if (!busy) setConversation(false);
           }}
         >
           <CodexConversation jobs={jobs} refresh={refresh} />
+        </Modal>
+      )}
+      {pdfPreview && (
+        <Modal
+          title={pdfPreview.title}
+          wide
+          onClose={() => setPdfPreview(null)}
+        >
+          <iframe
+            className="pdf-preview-frame"
+            title={pdfPreview.title}
+            src={assetUrl(pdfPreview.assetPath)}
+          />
+          <footer className="modal-footer">
+            {window.workbench?.openAsset && (
+              <button
+                type="button"
+                className="secondary"
+                onClick={() =>
+                  void window.workbench!.openAsset!(pdfPreview.assetPath)
+                }
+              >
+                系统打开
+              </button>
+            )}
+            <button
+              type="button"
+              className="primary"
+              onClick={() => setPdfPreview(null)}
+            >
+              关闭
+            </button>
+          </footer>
         </Modal>
       )}
       {childPreview && (
@@ -2142,6 +2394,16 @@ export function Settings({
   const [pickedCodex, setPickedCodex] = useState<CodexOptions>();
   const [savingCodex, setSavingCodex] = useState(false);
   const codexDefaults = pickedCodex ?? cli.defaults;
+  const canSaveAgyDefaults =
+    capabilities.antigravityCli && !window.workbench?.panel;
+  const agyCli = useAiCliStatus(
+    "antigravity-cli",
+    capabilities.antigravityCli,
+    canSaveAgyDefaults,
+  );
+  const [pickedAgy, setPickedAgy] = useState<CodexOptions>();
+  const [savingAgy, setSavingAgy] = useState(false);
+  const agyDefaults = pickedAgy ?? agyCli.defaults;
   const [baseUrl, setBaseUrl] = useState("https://api.openai.com/v1"),
     [model, setModel] = useState(""),
     [key, setKey] = useState(""),
@@ -2196,6 +2458,19 @@ export function Settings({
       notify((error as Error).message, true);
     } finally {
       setSavingCodex(false);
+    }
+  }
+  async function saveAgyDefaults() {
+    setSavingAgy(true);
+    try {
+      await api("PUT", "/settings/antigravity-cli", agyDefaults);
+      setPickedAgy(undefined);
+      agyCli.recheck();
+      notify("已保存 Antigravity CLI 默认配置。");
+    } catch (error) {
+      notify((error as Error).message, true);
+    } finally {
+      setSavingAgy(false);
     }
   }
   return (
@@ -2261,6 +2536,44 @@ export function Settings({
                 onClick={() => void saveCodexDefaults()}
               >
                 {savingCodex ? "正在保存…" : "保存为默认配置"}
+              </button>
+            </>
+          )}
+        </section>
+      )}
+      {capabilities.antigravityCli && (
+        <section className="settings-section">
+          <div className="section-label">本机 Antigravity CLI</div>
+          <p className="muted">
+            沿用本机
+            Antigravity（agy）登录，在收集箱整理、笔记优化、审稿交互与侧栏对话中作为可选
+            AI 引擎。
+          </p>
+          <div className="executor-status">
+            <span role="status">{antigravityCliLabels[agyCli.state]}</span>
+            <button
+              className="secondary"
+              disabled={agyCli.state === "checking"}
+              onClick={agyCli.recheck}
+            >
+              重新检查
+            </button>
+          </div>
+          {canSaveAgyDefaults && (
+            <>
+              <CodexOptionsFields
+                title="Antigravity CLI 运行设置"
+                catalog={agyCli.catalog}
+                value={agyDefaults}
+                disabled={savingAgy || agyCli.state === "checking"}
+                onChange={setPickedAgy}
+              />
+              <button
+                className="secondary"
+                disabled={savingAgy || agyCli.state === "checking"}
+                onClick={() => void saveAgyDefaults()}
+              >
+                {savingAgy ? "正在保存…" : "保存为默认配置"}
               </button>
             </>
           )}
@@ -2400,6 +2713,44 @@ export function Settings({
           先在收集箱建立共享批次，再在 Codex
           对话中要求整理。插件只读取你共享的材料，返回待审草稿。
         </p>
+        {capabilities.antigravityCli && (
+          <section className="settings-section">
+            <div className="section-label">本机 Antigravity CLI</div>
+            <p className="muted">
+              沿用本机
+              Antigravity（agy）登录，在收集箱整理、笔记优化、审稿交互与侧栏对话中作为可选
+              AI 引擎。
+            </p>
+            <div className="executor-status">
+              <span role="status">{antigravityCliLabels[agyCli.state]}</span>
+              <button
+                className="secondary"
+                disabled={agyCli.state === "checking"}
+                onClick={agyCli.recheck}
+              >
+                重新检查
+              </button>
+            </div>
+            {canSaveAgyDefaults && (
+              <>
+                <CodexOptionsFields
+                  title="Antigravity CLI 运行设置"
+                  catalog={agyCli.catalog}
+                  value={agyDefaults}
+                  disabled={savingAgy || agyCli.state === "checking"}
+                  onChange={setPickedAgy}
+                />
+                <button
+                  className="secondary"
+                  disabled={savingAgy || agyCli.state === "checking"}
+                  onClick={() => void saveAgyDefaults()}
+                >
+                  {savingAgy ? "正在保存…" : "保存为默认配置"}
+                </button>
+              </>
+            )}
+          </section>
+        )}
         {window.workbench?.panel ? (
           <p role="status">
             Codex 原生面板已连接。可直接编辑、收集材料和审核草稿。

@@ -59,7 +59,7 @@ const css = panel.outputFiles.find((f) => f.path.endsWith(".css")).text;
 fs.mkdirSync("plugins/knowledge-workbench/ui", { recursive: true });
 fs.writeFileSync(
   "plugins/knowledge-workbench/ui/workbench.html",
-  `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>知识工作台</title><style>${css.replaceAll("</style", "<\\/style")}</style></head><body><div id="root" role="main">正在连接知识工作台…</div><script>${js.replaceAll("</script", "<\\/script")}</script></body></html>`,
+  `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>萃思 · Distillory</title><style>${css.replaceAll("</style", "<\\/style")}</style></head><body><div id="root" role="main">正在连接萃思…</div><script>${js.replaceAll("</script", "<\\/script")}</script></body></html>`,
 );
 await build({
   ...common,

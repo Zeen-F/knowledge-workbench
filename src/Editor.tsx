@@ -38,6 +38,7 @@ import {
 } from "lucide-react";
 import { EditorLinkPreview, type LoadLinkPreview } from "./EditorLinkPreview";
 import type { ChildNoteResult, CodexReviewAnchor } from "../shared/contracts";
+import type { NoteChatSelection } from "../shared/note-chat";
 import type { NoteColor } from "../shared/note-colors";
 import { editNoteColor } from "./note-color-editing";
 
@@ -68,6 +69,8 @@ const defaultHighlightStyle = HighlightStyle.define([
 
 export type EditorHandle = {
   insert: (value: string) => void;
+  insertAtCursor: (value: string) => void;
+  append: (value: string) => void;
   wrap: (before: string, after: string) => void;
   setTextColor: (color: NoteColor | null) => boolean;
   focus: () => void;
@@ -95,6 +98,7 @@ type Props = {
   loadLinkPreview?: LoadLinkPreview;
   onCreateChild?: (anchor: ChildNoteAnchor) => void;
   onQuote?: (quote: CodexReviewAnchor) => void;
+  onSelectionChange?: (selection: NoteChatSelection | null) => void;
   readOnly?: boolean;
 };
 
@@ -146,6 +150,10 @@ export const Editor = forwardRef<EditorHandle, Props>(
     const [floatPos, setFloatPos] = useState<{
       top: number;
       left: number;
+    } | null>(null);
+    const [lightbox, setLightbox] = useState<{
+      src: string;
+      alt: string;
     } | null>(null);
     current.current = props;
     const canCreateChild = Boolean(props.onCreateChild);
@@ -356,6 +364,47 @@ export const Editor = forwardRef<EditorHandle, Props>(
           v.dispatch(v.state.replaceSelection(value));
           v.focus();
         },
+        insertAtCursor(value) {
+          const v = view.current;
+          if (!v || current.current.readOnly) return;
+          const sel = v.state.selection.main;
+          // Insert after the line containing a non-empty selection so we never
+          // overwrite or split the sentence/formula the user asked about.
+          const at = sel.empty ? sel.head : v.state.doc.lineAt(sel.to).to;
+          const needsLeading =
+            !sel.empty || (at > 0 && v.state.sliceDoc(at - 1, at) !== "\n");
+          const insert = (needsLeading ? "\n\n" : "") + value.trim() + "\n";
+          v.dispatch({
+            changes: { from: at, insert },
+            selection: { anchor: at + insert.length },
+            effects: EditorView.scrollIntoView(at + insert.length, {
+              y: "center",
+            }),
+          });
+          v.focus();
+        },
+        append(value) {
+          const v = view.current;
+          if (!v || current.current.readOnly) return;
+          const end = v.state.doc.length;
+          const prefix =
+            end === 0
+              ? ""
+              : v.state.sliceDoc(Math.max(0, end - 2), end) === "\n\n"
+                ? ""
+                : v.state.sliceDoc(Math.max(0, end - 1), end) === "\n"
+                  ? "\n"
+                  : "\n\n";
+          const insert = prefix + value.trim() + "\n";
+          v.dispatch({
+            changes: { from: end, insert },
+            selection: { anchor: end + insert.length },
+            effects: EditorView.scrollIntoView(end + insert.length, {
+              y: "end",
+            }),
+          });
+          v.focus();
+        },
         wrap(before, after) {
           const v = view.current;
           if (!v || current.current.readOnly) return;
@@ -511,6 +560,27 @@ export const Editor = forwardRef<EditorHandle, Props>(
               if (!update.view.hasFocus) setFloatPos(null);
               else updateFloatToolbar(update.view);
             }
+            if (
+              (update.selectionSet || update.docChanged) &&
+              current.current.onSelectionChange
+            ) {
+              const sel = update.state.selection.main;
+              if (sel.empty) {
+                current.current.onSelectionChange(null);
+              } else {
+                const text = update.state.sliceDoc(sel.from, sel.to).trim();
+                if (!text) {
+                  current.current.onSelectionChange(null);
+                } else {
+                  const line = update.state.doc.lineAt(sel.from);
+                  current.current.onSelectionChange({
+                    text,
+                    line: line.number,
+                    column: sel.from - line.from + 1,
+                  });
+                }
+              }
+            }
           }),
           EditorView.domEventHandlers({
             keydown(event, v) {
@@ -521,10 +591,16 @@ export const Editor = forwardRef<EditorHandle, Props>(
               );
             },
             mousedown(event) {
+              const target = event.target as HTMLElement;
               if (
-                event.button === 0 &&
-                (event.target as HTMLElement).closest("a[href]")
+                (target.closest(".md-interactive-embed") ||
+                  target.closest(".md-image") ||
+                  target.closest(".properties-fold")) &&
+                !target.closest("a[href]")
               ) {
+                return true;
+              }
+              if (event.button === 0 && target.closest("a[href]")) {
                 // Keep the rendered link until click can navigate. Moving the
                 // caret here would reveal source and remove the click target.
                 event.preventDefault();
@@ -602,6 +678,26 @@ export const Editor = forwardRef<EditorHandle, Props>(
         view.current = null;
       };
     }, [props.path]);
+    useEffect(() => {
+      const el = mount.current;
+      if (!el) return;
+      const onPreview = (event: Event) => {
+        const detail = (event as CustomEvent<{ src?: string; alt?: string }>)
+          .detail;
+        if (detail?.src)
+          setLightbox({ src: detail.src, alt: detail.alt || "" });
+      };
+      el.addEventListener("kwb-image-preview", onPreview);
+      return () => el.removeEventListener("kwb-image-preview", onPreview);
+    }, []);
+    useEffect(() => {
+      if (!lightbox) return;
+      const onKey = (event: KeyboardEvent) => {
+        if (event.key === "Escape") setLightbox(null);
+      };
+      window.addEventListener("keydown", onKey);
+      return () => window.removeEventListener("keydown", onKey);
+    }, [lightbox]);
     useEffect(() => {
       view.current?.dispatch({
         effects: access.current.reconfigure(
@@ -710,7 +806,7 @@ export const Editor = forwardRef<EditorHandle, Props>(
                 }}
               >
                 <MessageSquare size={15} />
-                就这段问 Codex
+                就这段问 AI
               </button>
             )}
           </div>
@@ -820,6 +916,30 @@ export const Editor = forwardRef<EditorHandle, Props>(
                 追问
               </button>
             )}
+          </div>
+        )}
+        {lightbox && (
+          <div
+            className="image-lightbox-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label={lightbox.alt || "图片大图预览"}
+            onClick={() => setLightbox(null)}
+          >
+            <div
+              className="image-lightbox-content"
+              onClick={(event) => event.stopPropagation()}
+            >
+              <button
+                type="button"
+                className="image-lightbox-close"
+                aria-label="关闭大图预览"
+                onClick={() => setLightbox(null)}
+              >
+                ×
+              </button>
+              <img src={lightbox.src} alt={lightbox.alt || "图片预览"} />
+            </div>
           </div>
         )}
       </>

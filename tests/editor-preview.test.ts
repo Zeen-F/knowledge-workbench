@@ -8,6 +8,7 @@ import {
 } from "@codemirror/state";
 import { EditorView, type DecorationSet } from "@codemirror/view";
 import {
+  editInteractiveLine,
   finishPreviewPointerSelection,
   previewField,
 } from "../src/editor-preview.ts";
@@ -247,7 +248,7 @@ test("block preview reveals the whole intersected block, including endpoints", (
   ].join("\n");
   const { state, field, calls } = fixture(doc, doc.length);
   const original = state.field(field);
-  assert.equal(original.candidates.length, 5);
+  assert.equal(original.candidates.length, 3);
   assert.equal(widgets(original).length, 5);
   assert.deepEqual(calls, { markdown: 3, math: 1 });
   const direct = state.facet(EditorView.decorations);
@@ -279,6 +280,32 @@ test("block preview reveals the whole intersected block, including endpoints", (
     }
   }
   assert.deepEqual(calls, { markdown: 3, math: 1 });
+
+  // Frontmatter and images stay rendered on normal cursor movement and only reveal on explicit edit.
+  const imgStart = doc.indexOf("![[synthetic.png]]");
+  const cursorOnImg = state.update({
+    selection: { anchor: imgStart + 2 },
+  }).state;
+  assert.equal(widgets(cursorOnImg.field(field)).length, 5);
+  const editingImg = cursorOnImg.update({
+    effects: editInteractiveLine.of(imgStart),
+    selection: { anchor: imgStart },
+  }).state;
+  assert.equal(widgets(editingImg.field(field)).length, 4);
+  const leftImg = editingImg.update({
+    selection: { anchor: doc.length },
+  }).state;
+  assert.equal(widgets(leftImg.field(field)).length, 5);
+
+  const cursorInFm = state.update({ selection: { anchor: 5 } }).state;
+  assert.equal(widgets(cursorInFm.field(field)).length, 5);
+  const editingFm = cursorInFm.update({
+    effects: editInteractiveLine.of(0),
+    selection: { anchor: 0 },
+  }).state;
+  assert.equal(widgets(editingFm.field(field)).length, 4);
+  const leftFm = editingFm.update({ selection: { anchor: doc.length } }).state;
+  assert.equal(widgets(leftFm.field(field)).length, 5);
 });
 
 test("multiple and reversed selections reveal only their lines and restore cached ranges", () => {
@@ -526,4 +553,29 @@ test("deterministic mixed selection transitions match independent full-range fil
     assert.equal(current.field(field).candidates, original.candidates);
   }
   assert.deepEqual(calls, originalCalls);
+});
+
+test("interactive embed widget stays rendered on cursor/pointer selection until explicit edit", () => {
+  const doc =
+    "前文\n[Cascode 交互演示](./cascode.interactive.html)\n后文\n[参考PDF](Assets/ref.pdf#page=2)";
+  const field = previewField("notes/synthetic.md");
+  const state = EditorState.create({ doc, extensions: [field] });
+  const initialWidgets = widgets(state.field(field));
+  assert.equal(initialWidgets.length, 2);
+
+  // Moving cursor onto the interactive embed line must NOT reveal raw markdown source.
+  const lineStart = doc.indexOf("[Cascode");
+  const moved = state.update({ selection: { anchor: lineStart + 3 } }).state;
+  assert.equal(widgets(moved.field(field)).length, 2);
+
+  // Explicit editInteractiveLine effect reveals the source for that line.
+  const editing = moved.update({
+    effects: editInteractiveLine.of(lineStart),
+    selection: { anchor: lineStart },
+  }).state;
+  assert.equal(widgets(editing.field(field)).length, 1);
+
+  // Moving selection away restores the interactive widget.
+  const restored = editing.update({ selection: { anchor: 0 } }).state;
+  assert.equal(widgets(restored.field(field)).length, 2);
 });

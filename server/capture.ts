@@ -11,12 +11,14 @@ import {
   AppError,
   atomicWrite,
   decodeBase64,
+  detectDocument,
   detectImage,
   digest,
   now,
   readUtf8,
   safePath,
   slug,
+  validateSafeSvg,
 } from "./files.ts";
 import { formatMarkdown } from "./markdown.ts";
 import type { Vault } from "./vault.ts";
@@ -89,6 +91,302 @@ export class Captures {
       .prepare("INSERT OR IGNORE INTO assets VALUES(?,?,?,?)")
       .run(hash, relative, mime, bytes.length);
     return { assetPath: relative, sha256: hash, mime };
+  }
+  svgAsset(bytes: Buffer, filename?: string) {
+    validateSafeSvg(bytes);
+    const hash = digest(bytes);
+    const relative = filename
+      ? `${this.vault.managed}/Assets/${filename}`
+      : `${this.vault.managed}/Assets/${hash}.svg`;
+    const file = this.vault.absolute(relative);
+    if (fs.existsSync(file)) {
+      if (digest(fs.readFileSync(file)) !== hash) {
+        if (!filename)
+          throw new AppError("已有附件与校验值不一致，请核对文件", 409);
+        atomicWrite(file, bytes, false);
+      }
+    } else atomicWrite(file, bytes, true);
+    this.vault.db
+      .prepare("INSERT OR IGNORE INTO assets VALUES(?,?,?,?)")
+      .run(hash, relative, "image/svg+xml", bytes.length);
+    return {
+      assetPath: relative,
+      sha256: hash,
+      mime: "image/svg+xml" as const,
+    };
+  }
+  documentAsset(bytes: Buffer, ext: string, mime: string) {
+    const hash = digest(bytes),
+      relative = `${this.vault.managed}/Assets/${hash}.${ext}`,
+      file = this.vault.absolute(relative);
+    if (fs.existsSync(file)) {
+      if (digest(fs.readFileSync(file)) !== hash)
+        throw new AppError("已有附件与校验值不一致，请核对文件", 409);
+    } else atomicWrite(file, bytes, true);
+    this.vault.db
+      .prepare("INSERT OR IGNORE INTO assets VALUES(?,?,?,?)")
+      .run(hash, relative, mime, bytes.length);
+    return { assetPath: relative, sha256: hash, mime };
+  }
+  sourceFigures(id: string) {
+    const file = path.join(this.vault.dataDir, "source-figures", id + ".json");
+    if (!fs.existsSync(file)) return [];
+    return JSON.parse(readUtf8(file));
+  }
+  addDocument({
+    title,
+    filename,
+    data,
+    note = "",
+    requestId,
+    taskId = "history",
+  }: {
+    title?: string;
+    filename: string;
+    data: string;
+    note?: string;
+    requestId?: string;
+    taskId?: string;
+  }) {
+    if (this.task(taskId).ended) throw new AppError("请先继续该收集任务", 409);
+    const baseName = path.basename(filename).trim();
+    if (!baseName) throw new AppError("请提供有效的文件名");
+    const encoded = data.replace(/^data:[^;]+;base64,/, "");
+    const bytes = Buffer.from(encoded, "base64");
+    const detected = detectDocument(bytes, baseName);
+    const docTitle =
+      (title || "").trim() || baseName.replace(/\.[^.]+$/, "") || "导入文档";
+    const id = requestId || randomUUID();
+    const requestHash = digest(
+      JSON.stringify({
+        docTitle,
+        baseName,
+        sha256: digest(bytes),
+        note,
+        ...(taskId !== "history" ? { taskId } : {}),
+      }),
+    );
+    const requestFile = path.join(
+      this.vault.dataDir,
+      "capture-requests",
+      id + ".json",
+    );
+    let capturedAt = now();
+    if (requestId && fs.existsSync(requestFile)) {
+      const receipt = JSON.parse(readUtf8(requestFile));
+      if (receipt.hash !== requestHash)
+        throw new AppError("文档导入标识已用于其他内容", 409);
+      capturedAt = receipt.capturedAt;
+    } else if (requestId) {
+      atomicWrite(
+        requestFile,
+        JSON.stringify({ hash: requestHash, capturedAt }),
+      );
+    }
+    const stored = this.documentAsset(bytes, detected.ext, detected.mime);
+    let bodyText = "";
+    let embeddedFigures = 0;
+    let strippedInlineData = false;
+    let pageCount: number | undefined;
+    let turns: number | undefined;
+    const figureManifest: Array<{
+      id: string;
+      line: number;
+      kind: string;
+      assetPath?: string;
+      sha256?: string;
+      alt: string;
+      labels?: string[];
+    }> = [];
+
+    if (detected.kind === "markdown") {
+      const rawText = new TextDecoder("utf-8", {
+        fatal: true,
+        ignoreBOM: true,
+      }).decode(bytes);
+      const lines = rawText.replace(/\r\n/g, "\n").split("\n");
+      let qCount = 0;
+      let aCount = 0;
+      const cleanedLines = lines.map((line, idx) => {
+        const lineNo = idx + 1;
+        const trimmed = line.trim();
+        if (/^(?:\*\*)?Q\s*[:：](?:\*\*)?$/.test(trimmed)) qCount++;
+        else if (/^(?:\*\*)?A\s*[:：](?:\*\*)?$/.test(trimmed)) aCount++;
+        if (!line.includes("data:image/")) return line;
+        return line.replace(
+          /!\[([^\]]*)\]\((data:image\/[^\s)]+)\)|(data:image\/[^\s<>)]+)/gi,
+          (_all, alt = "", imgUri?: string, bareUri?: string) => {
+            const uri = imgUri || bareUri || "";
+            strippedInlineData = true;
+            embeddedFigures++;
+            const figId = `F${String(embeddedFigures).padStart(3, "0")}`;
+            const comma = uri.indexOf(",");
+            const header = comma >= 0 ? uri.slice(0, comma).toLowerCase() : "";
+            const payload = comma >= 0 ? uri.slice(comma + 1) : "";
+            if (header.startsWith("data:image/svg+xml")) {
+              try {
+                const decoded = header.includes(";base64")
+                  ? Buffer.from(decodeURIComponent(payload), "base64")
+                  : Buffer.from(decodeURIComponent(payload), "utf-8");
+                const svgText = validateSafeSvg(decoded);
+                const saved = this.svgAsset(decoded);
+                const labels = [
+                  ...svgText.matchAll(
+                    /<(?:text|tspan|title|desc)\b[^>]*>([\s\S]*?)<\/(?:text|tspan|title|desc)>/gi,
+                  ),
+                ]
+                  .map((m) =>
+                    m[1]
+                      .replace(/<[^>]+>/g, "")
+                      .replace(/\s+/g, " ")
+                      .trim(),
+                  )
+                  .filter(Boolean)
+                  .slice(0, 40);
+                figureManifest.push({
+                  id: figId,
+                  line: lineNo,
+                  kind: "svg",
+                  assetPath: saved.assetPath,
+                  sha256: saved.sha256,
+                  alt,
+                  labels,
+                });
+                return `[内嵌图 ${figId} · svg · ${saved.assetPath}${alt ? ` · ${alt}` : ""}]`;
+              } catch {
+                figureManifest.push({
+                  id: figId,
+                  line: lineNo,
+                  kind: "svg-unverified",
+                  alt,
+                });
+                return `[内嵌图 ${figId} · svg（未通过静态校验）]`;
+              }
+            }
+            if (
+              header.includes(";base64") &&
+              /^data:image\/(png|jpeg|webp)/i.test(header)
+            ) {
+              try {
+                const decoded = Buffer.from(payload, "base64");
+                const saved = this.asset(decoded);
+                figureManifest.push({
+                  id: figId,
+                  line: lineNo,
+                  kind: "image",
+                  assetPath: saved.assetPath,
+                  sha256: saved.sha256,
+                  alt,
+                });
+                return `[内嵌图 ${figId} · image · ${saved.assetPath}${alt ? ` · ${alt}` : ""}]`;
+              } catch {
+                figureManifest.push({
+                  id: figId,
+                  line: lineNo,
+                  kind: "image-invalid",
+                  alt,
+                });
+                return `[内嵌图 ${figId} · image（解码失败）]`;
+              }
+            }
+            figureManifest.push({
+              id: figId,
+              line: lineNo,
+              kind: "embedded",
+              alt,
+            });
+            return `[内嵌图 ${figId}]`;
+          },
+        );
+      });
+      if (qCount > 0 && qCount === aCount) turns = qCount;
+      bodyText = cleanedLines.join("\n");
+      if (bodyText.length > 1_500_000)
+        throw new AppError("去内嵌图后正文仍超过 150 万字符，请分段导入", 413);
+      if (figureManifest.length) {
+        atomicWrite(
+          path.join(this.vault.dataDir, "source-figures", id + ".json"),
+          JSON.stringify(figureManifest, null, 2),
+        );
+      }
+    } else {
+      const latin = bytes.toString("latin1");
+      const pageMatches = latin.match(/\/Type\s*\/Page\b(?!s)/g);
+      if (pageMatches?.length) pageCount = pageMatches.length;
+      else {
+        const counts = [...latin.matchAll(/\/Count\s+(\d+)/g)].map((m) =>
+          Number(m[1]),
+        );
+        if (counts.length) pageCount = Math.max(...counts);
+      }
+      bodyText = [
+        `原文件：[[${stored.assetPath}|${baseName}]]`,
+        `大小：${(bytes.length / (1024 * 1024)).toFixed(2)} MiB${pageCount ? ` · 约 ${pageCount} 页` : ""}`,
+        "说明：PDF 原件已归档至知识库 Assets，需要逐页阅读与批注请在 Paperdesk 打开。",
+      ].join("\n\n");
+    }
+
+    const ref = sourceRefSchema.parse({
+      schema: "source-ref/v1",
+      id,
+      kind: detected.kind,
+      capturedAt,
+      title: docTitle,
+      assetPath: stored.assetPath,
+      sha256: stored.sha256,
+      mime: detected.mime,
+      document: {
+        originalName: baseName,
+        byteLength: bytes.length,
+        ...(detected.kind === "markdown"
+          ? {
+              textChars: bodyText.length,
+              embeddedFigures,
+              strippedInlineData,
+              ...(turns !== undefined ? { turns } : {}),
+            }
+          : { ...(pageCount ? { pageCount } : {}) }),
+      },
+      ...(taskId !== "history" ? { taskId } : {}),
+    });
+    const relative = `${this.vault.managed}/Inbox/${ref.capturedAt.slice(0, 10)}--${slug(docTitle)}--${id.slice(0, 8)}.md`;
+    if (requestId && fs.existsSync(this.vault.absolute(relative))) {
+      const existing = this.vault.read(relative);
+      if (existing.metadata.kb_capture_request !== requestHash)
+        throw new AppError("已有材料与导入请求不同，请核对", 409);
+      this.vault.index(relative);
+      return this.get(id);
+    }
+    const headerLines = [
+      `# ${docTitle}`,
+      "",
+      `> 导入文档：[[${stored.assetPath}|${baseName}]]（${(bytes.length / 1024).toFixed(1)} KiB${turns ? ` · ${turns} 轮对话` : ""}${embeddedFigures ? ` · 已剥离 ${embeddedFigures} 张内嵌图至 Assets` : ""}${pageCount ? ` · 约 ${pageCount} 页` : ""}）`,
+      "",
+    ];
+    if (note.trim()) {
+      headerLines.push("## 我当时的想法", "", note.trim(), "");
+    }
+    headerLines.push("## 文档正文", "", bodyText, "");
+    atomicWrite(
+      this.vault.absolute(relative),
+      formatMarkdown(
+        {
+          title: docTitle,
+          note_type: "source-note",
+          domain: "shared",
+          status: "working",
+          source: [],
+          tags: [],
+          kb_id: id,
+          kb_source: ref,
+          ...(requestId ? { kb_capture_request: requestHash } : {}),
+        },
+        headerLines.join("\n"),
+      ),
+      true,
+    );
+    this.vault.index(relative);
+    return this.get(id);
   }
   add({
     title,

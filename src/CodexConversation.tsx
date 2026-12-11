@@ -15,6 +15,7 @@ import {
   type CodexConversation as Conversation,
   type CodexReviewInput,
   type Job,
+  type LocalAiEngine,
 } from "../shared/contracts";
 import type { CodexCatalog, CodexOptions } from "../shared/codex-options";
 import { api, prettyState, shortDate } from "./client";
@@ -45,6 +46,9 @@ type ReviewPane = {
   onOpenDraft: (id: string) => void;
   onSend: (message: ReviewMessage) => Promise<void>;
   onClose: () => void;
+  engine: LocalAiEngine;
+  availableEngines: LocalAiEngine[];
+  onEngineChange: (engine: LocalAiEngine) => void;
   options: CodexOptions;
   catalog?: CodexCatalog;
   connection: {
@@ -84,7 +88,10 @@ export function CodexConversation({
   const available = [
     ...new Map(
       jobs
-        .filter((job) => job.executor === "codex-cli")
+        .filter(
+          (job) =>
+            job.executor === "codex-cli" || job.executor === "antigravity-cli",
+        )
         .map((job) => [codexRootJob(job), job] as const)
         .reverse(),
     ),
@@ -215,6 +222,7 @@ export function CodexConversation({
       mode,
       quote: comments ? undefined : anchor?.text,
       comments,
+      executor: review.engine,
       codexOptions: options,
     };
     const key = JSON.stringify([review.proposalId, instruction, input]);
@@ -297,16 +305,35 @@ export function CodexConversation({
   return (
     <section
       className={"codex-conversation" + (review ? " review-chat" : "")}
-      aria-label={review ? "Codex 对话" : undefined}
+      aria-label={review ? "AI 审稿交互" : undefined}
     >
       {review ? (
         <header className="review-chat-header">
           <MessageSquare size={16} />
-          <h2>Codex 对话</h2>
+          <h2>AI 审稿交互</h2>
+          {review.availableEngines.length > 1 && (
+            <select
+              className="review-engine-select"
+              aria-label="审稿 AI 引擎"
+              value={review.engine}
+              disabled={busy || Boolean(active)}
+              onChange={(event) => {
+                setPicked(undefined);
+                review.onEngineChange(event.target.value as LocalAiEngine);
+              }}
+            >
+              {review.availableEngines.includes("codex-cli") && (
+                <option value="codex-cli">Codex</option>
+              )}
+              {review.availableEngines.includes("antigravity-cli") && (
+                <option value="antigravity-cli">Antigravity</option>
+              )}
+            </select>
+          )}
           <span className="review-chat-base">{draftLabel}</span>
           <button
             className="icon"
-            aria-label="折叠 Codex 对话"
+            aria-label="折叠 AI 审稿交互"
             onClick={review.onClose}
           >
             <X size={17} />
@@ -418,7 +445,10 @@ export function CodexConversation({
                 <div className="conversation-message conversation-answer">
                   <div className="conversation-message-heading">
                     <strong>
-                      <Sparkles size={14} aria-hidden="true" /> Codex
+                      <Sparkles size={14} aria-hidden="true" />{" "}
+                      {turn.executor === "antigravity-cli"
+                        ? "Antigravity"
+                        : "Codex"}
                     </strong>
                     <span
                       className={"conversation-status " + turn.state}
@@ -504,6 +534,11 @@ export function CodexConversation({
                     />
                   </summary>
                   <CodexOptionsFields
+                    title={
+                      review.engine === "antigravity-cli"
+                        ? "Antigravity CLI 运行设置"
+                        : "Codex CLI 运行设置"
+                    }
                     catalog={review.catalog}
                     value={options}
                     disabled={
@@ -608,8 +643,8 @@ export function CodexConversation({
               <textarea
                 ref={composer}
                 value={feedback.instruction}
-                aria-label="给 Codex 的消息"
-                placeholder="写一条问题或修改意见…"
+                aria-label="给 AI 的消息"
+                placeholder="写一条审稿意见、疑问或修改方向…"
                 rows={2}
                 maxLength={10000}
                 disabled={busy || review.disabled}

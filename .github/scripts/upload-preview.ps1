@@ -36,7 +36,7 @@ if ($ValidateOnly) { Write-Output "Validated package run $runId and draft $tag";
 
 $root = Join-Path $PSScriptRoot '../../.local/release-upload'
 $assetsDirectory = Join-Path $root 'release'
-$installer = Join-Path $assetsDirectory "KnowledgeWorkbench-$version-win-x64.exe"
+$installer = Join-Path $assetsDirectory "Distillory-$version-win-x64.exe"
 $blockmap = "$installer.blockmap"
 foreach ($file in @($installer, $blockmap)) {
   if (-not (Test-Path -LiteralPath $file -PathType Leaf) -or (Get-Item -LiteralPath $file).Length -eq 0) { throw 'Missing package asset' }

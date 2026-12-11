@@ -31,11 +31,11 @@ jobs:
         shell: pwsh
         run: |
           $version = (Get-Content package.json | ConvertFrom-Json).version
-          $installer = (Resolve-Path "release/KnowledgeWorkbench-$version-win-x64.exe").Path
+          $installer = (Resolve-Path "release/Distillory-$version-win-x64.exe").Path
           $target = Join-Path $env:RUNNER_TEMP 'knowledge-workbench-app'
           $process = Start-Process -FilePath $installer -ArgumentList @('/S', '/currentuser', "/D=$target") -WindowStyle Hidden -PassThru -Wait
           if ($process.ExitCode -ne 0) { throw "Installer exited $($process.ExitCode)" }
-          "KWB_TEST_EXE=$target/Knowledge Workbench.exe" | Add-Content $env:GITHUB_ENV
+          "KWB_TEST_EXE=$target/Distillory.exe" | Add-Content $env:GITHUB_ENV
           "KWB_TEST_INSTALLER=$installer" | Add-Content $env:GITHUB_ENV
       - name: Test packaged app
         shell: pwsh

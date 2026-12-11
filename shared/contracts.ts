@@ -4,6 +4,7 @@ import {
   type ResearchProfileSnapshot,
 } from "./research-profiles.ts";
 import { codexOptionsSchema, type CodexOptions } from "./codex-options.ts";
+import { interactiveAttachmentName } from "./interactive-attachments.ts";
 
 export const PRODUCT = "knowledge-workbench";
 export const API_VERSION = 1;
@@ -82,15 +83,36 @@ export const paperdeskRefSchema = z.object({
   rects: z.array(rectSchema).max(100),
   quote: z.string().max(100000).default(""),
 });
+export const documentMetaSchema = z.object({
+  originalName: z.string().min(1).max(500),
+  byteLength: z.number().int().positive(),
+  textChars: z.number().int().nonnegative().optional(),
+  embeddedFigures: z.number().int().nonnegative().optional(),
+  strippedInlineData: z.boolean().optional(),
+  pageCount: z.number().int().positive().optional(),
+  turns: z.number().int().nonnegative().optional(),
+});
+export type DocumentMeta = z.infer<typeof documentMetaSchema>;
 export const sourceRefSchema = z.object({
   schema: z.literal("source-ref/v1"),
   id: z.string().uuid(),
-  kind: z.enum(["image", "text", "paperdesk"]),
+  kind: z.enum(["image", "text", "paperdesk", "markdown", "pdf"]),
   capturedAt: z.string(),
   title: z.string().max(1000),
   assetPath: relativePathSchema.optional(),
   sha256: hashSchema.optional(),
-  mime: z.enum(["image/png", "image/jpeg", "image/webp"]).optional(),
+  mime: z
+    .enum([
+      "image/png",
+      "image/jpeg",
+      "image/webp",
+      "image/svg+xml",
+      "text/markdown",
+      "text/plain",
+      "application/pdf",
+    ])
+    .optional(),
+  document: documentMetaSchema.optional(),
   paperdesk: paperdeskRefSchema.optional(),
   transferId: z.string().uuid().optional(),
   taskId: z.string().uuid().optional(),
@@ -145,7 +167,14 @@ export type Capture = {
   text: string;
   version?: string;
 };
-export const batchExecutorSchema = z.enum(["codex-cli", "api", "codex"]);
+export const localAiEngineSchema = z.enum(["codex-cli", "antigravity-cli"]);
+export type LocalAiEngine = z.infer<typeof localAiEngineSchema>;
+export const batchExecutorSchema = z.enum([
+  "codex-cli",
+  "antigravity-cli",
+  "api",
+  "codex",
+]);
 export type BatchExecutor = z.infer<typeof batchExecutorSchema>;
 export const MAX_OPTIMIZATION_REFERENCES = 10;
 export const noteOptimizationInputSchema = z.object({
@@ -153,6 +182,7 @@ export const noteOptimizationInputSchema = z.object({
   scope: z.enum(["workbench", "vault"]),
   referencePaths: z.array(relativePathSchema).max(MAX_OPTIMIZATION_REFERENCES),
   instruction: z.string().max(2000),
+  executor: localAiEngineSchema.optional(),
   codexOptions: codexOptionsSchema.optional(),
   researchProfile: researchSelectionSchema.optional(),
 });
@@ -201,6 +231,7 @@ export const codexReviewInputSchema = z
       .min(1)
       .max(maxRevisionComments)
       .optional(),
+    executor: localAiEngineSchema.optional(),
     codexOptions: codexOptionsSchema.optional(),
   })
   .refine((review) => !review.comments || review.mode === "revision");
@@ -258,6 +289,46 @@ export const childNoteDraftSchema = z.object({
 });
 export type ChildNoteDraft = z.infer<typeof childNoteDraftSchema>;
 const childNotesSchema = z.array(childNoteDraftSchema).max(20).optional();
+export const interactiveAttachmentDraftSchema = z.object({
+  filename: z
+    .string()
+    .min(1)
+    .max(200)
+    .refine(
+      (value) => interactiveAttachmentName(value) === value,
+      "互动演示文件名须为同目录的 .interactive.html",
+    ),
+  html: z
+    .string()
+    .min(1)
+    .max(2 * 1024 * 1024),
+});
+export type InteractiveAttachmentDraft = z.infer<
+  typeof interactiveAttachmentDraftSchema
+>;
+export const svgAssetDraftSchema = z.object({
+  filename: z
+    .string()
+    .min(1)
+    .max(200)
+    .refine(
+      (value) =>
+        /^[a-zA-Z0-9._\-\u4e00-\u9fff ]+\.svg$/i.test(value) &&
+        !value.includes("..") &&
+        !value.startsWith("."),
+      "SVG 文件名须为有效的 .svg 名称",
+    ),
+  svg: z
+    .string()
+    .min(1)
+    .max(2 * 1024 * 1024),
+});
+export type SvgAssetDraft = z.infer<typeof svgAssetDraftSchema>;
+const interactiveAttachmentsSchema = z
+  .array(interactiveAttachmentDraftSchema)
+  .max(6)
+  .optional();
+const svgAssetsSchema = z.array(svgAssetDraftSchema).max(40).optional();
 export const noteRevisionResultSchema = z.object({
   markdown: z.string().min(1).max(500000),
   unresolved: z.array(z.string().max(2000)).max(50).default([]),
@@ -275,6 +346,8 @@ export const draftProposalSchema = z
     sourceIds: z.array(z.string().uuid()).min(1),
     unresolved: noteRevisionResultSchema.shape.unresolved,
     childNotes: childNotesSchema,
+    interactiveAttachments: interactiveAttachmentsSchema,
+    svgAssets: svgAssetsSchema,
   })
   .refine(
     (p) => p.action !== "amend" || Boolean(p.targetPath && p.baseHash),
@@ -332,6 +405,7 @@ export type CodexConversation = {
     instruction: string;
     state: string;
     error: string | null;
+    executor?: BatchExecutor;
     followUp: boolean;
     mode?: CodexReviewInput["mode"];
     quote?: string;
@@ -386,6 +460,7 @@ export interface DesktopBridge {
   }>;
   openExternal(url: string): Promise<void>;
   openInteractive?(path: string, target: string): Promise<void>;
+  openAsset?(assetPath: string): Promise<void>;
   onFlush(callback: () => Promise<void>): () => void;
   onCapture(callback: () => void): () => void;
   onCollectionRequested?(callback: () => void): () => void;

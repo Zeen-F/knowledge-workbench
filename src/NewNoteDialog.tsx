@@ -11,6 +11,7 @@ export function NewNoteDialog({
   initialTitle = "",
   child = false,
   onCreate,
+  onImport,
   onClose,
 }: {
   folders: NoteFolders;
@@ -18,6 +19,7 @@ export function NewNoteDialog({
   initialTitle?: string;
   child?: boolean;
   onCreate: (note: NewNoteInput) => Promise<void>;
+  onImport?: (folder: string) => void;
   onClose: () => void;
 }) {
   const [title, setTitle] = useState(initialTitle);
@@ -85,6 +87,17 @@ export function NewNoteDialog({
           </p>
         )}
         <footer className="modal-footer">
+          {!child && onImport && (
+            <button
+              type="button"
+              className="secondary"
+              style={{ marginRight: "auto" }}
+              disabled={busy}
+              onClick={() => onImport(folder)}
+            >
+              导入本地 .md…
+            </button>
+          )}
           <button
             type="button"
             className="secondary"

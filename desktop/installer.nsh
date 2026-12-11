@@ -7,7 +7,7 @@
   ; Windows refuses write access until the process has exited. No bytes are written.
   System::Call 'kernel32::CreateFileW(w "$INSTDIR\${APP_EXECUTABLE_FILENAME}", i 0x40000000, i 0, p 0, i 3, i 0, p 0) p .r0'
   ${If} $0 == -1
-    MessageBox MB_OK|MB_ICONEXCLAMATION "Knowledge Workbench is still in use. Save and close its windows and Codex connections, then try again. No process has been stopped." /SD IDOK
+    MessageBox MB_OK|MB_ICONEXCLAMATION "Distillory is still in use. Save and close its windows and Codex connections, then try again. No process has been stopped." /SD IDOK
     SetErrorLevel 2
     Quit
   ${Else}

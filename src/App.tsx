@@ -9,8 +9,11 @@ import { interactiveAttachmentName } from "../shared/interactive-attachments";
 import { noteOutline } from "../shared/note-outline";
 import { NoteTree } from "./NoteTree";
 import { NoteOptimization } from "./NoteOptimization";
+import { NoteSidebarChat } from "./NoteSidebarChat";
+import type { NoteChatSelection } from "../shared/note-chat";
 import { NoteColorMenu } from "./NoteColorMenu";
 import { NewNoteDialog, type NewNoteInput } from "./NewNoteDialog";
+import { ImportNoteDialog, type ImportNoteItem } from "./ImportNoteDialog";
 import { NewFolderDialog } from "./NewFolderDialog";
 import { FolderOptions } from "./FolderOptions";
 import {
@@ -37,6 +40,7 @@ import {
   Ellipsis,
   FilePenLine,
   FileText,
+  FileUp,
   FolderOpen,
   FolderPlus,
   History,
@@ -85,7 +89,7 @@ import {
 import { Editor, type ChildNoteAnchor, type EditorHandle } from "./Editor";
 import { CollectionInbox } from "./CollectionInbox";
 import { Diff, Modal, Review, Settings } from "./Panels";
-import { assetUrl } from "./markdown";
+import { assetUrl, resolvePath } from "./markdown";
 
 type Tab = {
   note: Note;
@@ -154,6 +158,9 @@ export default function App() {
     [right, setRight] = useState(true),
     [settings, setSettings] = useState(false),
     [creation, setCreation] = useState<NoteCreation | null>(null);
+  const [importingNotesFolder, setImportingNotesFolder] = useState<
+    string | null
+  >(null);
   const [folders, setFolders] = useState<NoteFolders>({
     root: MANAGED,
     folders: [],
@@ -222,8 +229,12 @@ export default function App() {
   const [noteActionPending, setNoteActionPending] = useState(false);
   const [deleting, setDeleting] = useState<NoteSummary | null>(null);
   const [optimizing, setOptimizing] = useState<NoteSummary | null>(null);
+  const [optimizeInstruction, setOptimizeInstruction] = useState("");
+  const [editorSelection, setEditorSelection] =
+    useState<NoteChatSelection | null>(null);
   const [manualLink, setManualLink] = useState("");
   const [attachment, setAttachment] = useState<any>(null);
+  const [importingPdfCite, setImportingPdfCite] = useState(false);
   const [, draw] = useState(0),
     tabs = useRef<Record<string, Tab>>({}),
     saves = useRef<Partial<Record<string, Promise<void>>>>({}),
@@ -231,6 +242,7 @@ export default function App() {
     timers = useRef<Record<string, ReturnType<typeof setTimeout>>>({}),
     editor = useRef<EditorHandle>(null),
     imageInput = useRef<HTMLInputElement>(null),
+    pdfCiteInput = useRef<HTMLInputElement>(null),
     activeRef = useRef(active),
     statusRef = useRef(status),
     toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -240,6 +252,9 @@ export default function App() {
     path: string;
     offset: number;
   } | null>(null);
+  useEffect(() => {
+    setEditorSelection(null);
+  }, [active]);
   useEffect(() => {
     if (referenceJump?.path !== active || !editor.current) return;
     editor.current.goTo(referenceJump.offset, true);
@@ -699,9 +714,13 @@ export default function App() {
     menu.querySelector("button")?.focus({ preventScroll: true });
     return true;
   }
-  async function chooseFolderAction(action: "rename" | "trash") {
+  async function chooseFolderAction(action: "import" | "rename" | "trash") {
     folderMenu.current?.hidePopover();
     const path = folderMenuPath.current;
+    if (action === "import") {
+      startImport(path);
+      return;
+    }
     if (action === "rename") {
       setFolderRenaming(path);
       return;
@@ -831,6 +850,36 @@ export default function App() {
     if (!statusRef.current?.vault) return;
     setCreation({});
   }
+  function startImport(folder?: string) {
+    if (!statusRef.current?.vault) return;
+    setImportingNotesFolder(folder || activeWorkspace || folders.root);
+  }
+  async function importMarkdownNotes(
+    items: ImportNoteItem[],
+    targetFolder: string,
+  ) {
+    if (!items.length) return;
+    const imported: Note[] = [];
+    for (const item of items) {
+      const created = await api<Note>("POST", "/notes/import", {
+        ...item,
+        folder: targetFolder,
+      });
+      imported.push(created);
+    }
+    setImportingNotesFolder(null);
+    setScope("workbench");
+    selectWorkspace(
+      targetFolder && targetFolder !== folders.root ? targetFolder : "",
+    );
+    void refresh().catch((e) => notify(e.message, true));
+    await openNote(imported[0].path);
+    notify(
+      imported.length === 1
+        ? `已导入「${imported[0].title}」`
+        : `已导入 ${imported.length} 篇 Markdown 笔记`,
+    );
+  }
   function startCreateChild(path: string, anchor: ChildNoteAnchor) {
     const tab = tabs.current[path];
     if (!tab || tab.note.owner === "paperdesk") return;
@@ -892,6 +941,42 @@ export default function App() {
       notify("笔记尚未保存，标签页已保留：" + (e as Error).message, true);
     }
   }
+  async function importAndCitePdf(files: File[]) {
+    if (!files.length || !active || importingPdfCite) return;
+    const targetPath = active;
+    setImportingPdfCite(true);
+    try {
+      const citations: string[] = [];
+      for (const file of files) {
+        const captured = await api<Capture>("POST", "/captures/document", {
+          title: file.name.replace(/\.[^.]+$/, ""),
+          filename: file.name,
+          data: await fileData(file),
+          note: "",
+        });
+        if (captured.ref.assetPath) {
+          const display = captured.ref.document?.originalName || file.name;
+          citations.push(`[[${captured.ref.assetPath}|${display}]]`);
+        }
+      }
+      if (citations.length) {
+        const snippet = citations.join("\n");
+        if (activeRef.current === targetPath && editor.current) {
+          editor.current.insertAtCursor(snippet);
+        } else {
+          const tab = tabs.current[targetPath];
+          if (tab) change(targetPath, tab.content + "\n\n" + snippet + "\n");
+        }
+        await flushPath(targetPath);
+        await refresh();
+        notify(`已导入并引用 ${citations.length} 份 PDF`);
+      }
+    } catch (e) {
+      notify((e as Error).message, true);
+    } finally {
+      setImportingPdfCite(false);
+    }
+  }
   async function insertImages(files: File[]) {
     try {
       const snippets: string[] = [];
@@ -931,7 +1016,7 @@ export default function App() {
     if (style === "markdown" && interactiveAttachmentName(target)) {
       try {
         if (!window.workbench?.openInteractive)
-          throw new Error("请在桌面版知识工作台打开互动演示");
+          throw new Error("请在桌面版萃思打开互动演示");
         await window.workbench.openInteractive(active, target);
       } catch (error) {
         notify((error as Error).message, true);
@@ -941,6 +1026,23 @@ export default function App() {
     if (/^https?:/.test(target)) {
       void openExternal(target);
       return;
+    }
+    const [rawRef, fragment] = target.split("#");
+    if (/\.pdf$/i.test(rawRef)) {
+      const assetPath =
+        localLinkTarget(rawRef, active, style) || resolvePath(rawRef, active);
+      const pageMatch = fragment?.match(/(?:^|&)page=(\d+)/i);
+      const page = pageMatch ? Number(pageMatch[1]) : undefined;
+      if (assetPath) {
+        setAttachment({
+          label:
+            label || assetPath.slice(assetPath.lastIndexOf("/") + 1) || "PDF",
+          assetPath,
+          isPdf: true,
+          ...(page ? { page } : {}),
+        });
+        return;
+      }
     }
     const from = active;
     const generation = ++openGeneration.current;
@@ -1236,7 +1338,7 @@ export default function App() {
             }}
           >
             <span className="brand-z-badge" aria-hidden="true">
-              Z
+              萃
             </span>
             <span>{status?.vault?.name || "选择知识库"}</span>
             <ChevronDown size={12} />
@@ -1251,6 +1353,16 @@ export default function App() {
               disabled={!status?.vault}
             >
               <Search size={14} />
+            </button>
+            <button
+              type="button"
+              className="icon small"
+              aria-label="导入 Markdown 文件"
+              title="导入本地 Markdown 文件到专题文件夹"
+              onClick={() => startImport()}
+              disabled={!status?.vault}
+            >
+              <FileUp size={14} />
             </button>
             <button
               type="button"
@@ -1529,7 +1641,7 @@ export default function App() {
               </div>
             ) : (
               <div className="breadcrumbs">
-                <span>知识工作台</span>
+                <span>萃思</span>
                 <span>/</span>
                 <strong>
                   {view === "inbox"
@@ -1818,6 +1930,7 @@ export default function App() {
           <Review
             key={status.vault.id}
             vaultId={status.vault.id}
+            capabilities={status.capabilities || {}}
             proposals={proposals}
             jobs={jobs}
             folders={folders}
@@ -1953,6 +2066,7 @@ export default function App() {
                     content={t.content}
                     source={source}
                     onChange={(content) => change(active, content)}
+                    onSelectionChange={setEditorSelection}
                     onImages={insertImages}
                     onLink={followLink}
                     loadLinkPreview={loadLinkPreview}
@@ -2043,7 +2157,9 @@ export default function App() {
                   </section>
                 )}
                 {right && !splitPath && (
-                  <aside className="context-panel">
+                  <aside
+                    className={`context-panel${contextTab === "ai" ? " ai-mode" : ""}`}
+                  >
                     <div
                       className="context-tabs-header"
                       role="tablist"
@@ -2053,7 +2169,7 @@ export default function App() {
                         [
                           ["outline", "脉络"],
                           ["links", "连接"],
-                          ["ai", "AI·来源"],
+                          ["ai", "AI"],
                         ] as const
                       ).map(([key, label]) => (
                         <button
@@ -2067,27 +2183,32 @@ export default function App() {
                         </button>
                       ))}
                     </div>
-                    <div className="context-body">
-                      {relations?.outgoing?.some(
-                        (link: any) => link.kind === "interactive",
-                      ) && (
-                        <section className="interactive-companion-section">
-                          <h3>配套离线互动演示</h3>
-                          {relations.outgoing
-                            .filter((link: any) => link.kind === "interactive")
-                            .map((link: any, i: number) => (
-                              <button
-                                key={i}
-                                className="related-link interactive-companion-btn"
-                                onClick={() =>
-                                  void followLink(link.to_ref, link.label)
-                                }
-                              >
-                                {link.label || link.to_ref}
-                              </button>
-                            ))}
-                        </section>
-                      )}
+                    <div
+                      className={`context-body${contextTab === "ai" ? " ai-mode" : ""}`}
+                    >
+                      {contextTab !== "ai" &&
+                        relations?.outgoing?.some(
+                          (link: any) => link.kind === "interactive",
+                        ) && (
+                          <section className="interactive-companion-section">
+                            <h3>配套离线互动演示</h3>
+                            {relations.outgoing
+                              .filter(
+                                (link: any) => link.kind === "interactive",
+                              )
+                              .map((link: any, i: number) => (
+                                <button
+                                  key={i}
+                                  className="related-link interactive-companion-btn"
+                                  onClick={() =>
+                                    void followLink(link.to_ref, link.label)
+                                  }
+                                >
+                                  {link.label || link.to_ref}
+                                </button>
+                              ))}
+                          </section>
+                        )}
                       {contextTab === "outline" && (
                         <>
                           <div className="note-properties">
@@ -2159,8 +2280,111 @@ export default function App() {
                       )}
                       {contextTab === "links" && (
                         <>
+                          {Boolean(t.note.metadata.kb_source) && (
+                            <section>
+                              <h3>材料来源</h3>
+                              <p>
+                                {(t.note.metadata.kb_source as any).paperdesk
+                                  ? `${(t.note.metadata.kb_source as any).paperdesk.title} · PDF 第 ${(t.note.metadata.kb_source as any).paperdesk.page} 页`
+                                  : String(
+                                      (t.note.metadata.kb_source as any).kind,
+                                    )}
+                              </p>
+                              {(t.note.metadata.kb_source as any).paperdesk && (
+                                <button
+                                  className="secondary"
+                                  onClick={() => {
+                                    const source = t.note.metadata
+                                      .kb_source as any;
+                                    void openResolvedExternal(
+                                      async () =>
+                                        (
+                                          await api(
+                                            "GET",
+                                            `/paperdesk/source?sourceId=${encodeURIComponent(source.id)}`,
+                                          )
+                                        ).url,
+                                    ).catch((e) => notify(e.message, true));
+                                  }}
+                                >
+                                  回到纸间原页
+                                  <ArrowUpRight size={13} />
+                                </button>
+                              )}
+                              {(t.note.metadata.kb_source as any).kind ===
+                                "pdf" &&
+                                (t.note.metadata.kb_source as any)
+                                  .assetPath && (
+                                  <div className="pdf-source-actions">
+                                    <button
+                                      type="button"
+                                      className="secondary"
+                                      onClick={() => {
+                                        const source = t.note.metadata
+                                          .kb_source as any;
+                                        setAttachment({
+                                          label:
+                                            source.document?.originalName ||
+                                            source.title ||
+                                            "原始 PDF",
+                                          assetPath: source.assetPath,
+                                          isPdf: true,
+                                        });
+                                      }}
+                                    >
+                                      预览原 PDF
+                                    </button>
+                                    {window.workbench?.openAsset && (
+                                      <button
+                                        type="button"
+                                        className="text-button"
+                                        onClick={() =>
+                                          void window.workbench!.openAsset!(
+                                            (t.note.metadata.kb_source as any)
+                                              .assetPath,
+                                          )
+                                        }
+                                      >
+                                        系统打开
+                                      </button>
+                                    )}
+                                  </div>
+                                )}
+                            </section>
+                          )}
                           <section>
-                            <h3>相关笔记与附件</h3>
+                            <div className="sidebar-section-header">
+                              <h3>相关笔记与附件</h3>
+                              {t.note.owner !== "paperdesk" && (
+                                <>
+                                  <input
+                                    ref={pdfCiteInput}
+                                    type="file"
+                                    multiple
+                                    accept=".pdf,application/pdf"
+                                    hidden
+                                    onChange={(e) => {
+                                      void importAndCitePdf([
+                                        ...(e.target.files || []),
+                                      ]);
+                                      e.target.value = "";
+                                    }}
+                                  />
+                                  <button
+                                    type="button"
+                                    className="text-button"
+                                    disabled={importingPdfCite}
+                                    onClick={() =>
+                                      pdfCiteInput.current?.click()
+                                    }
+                                  >
+                                    {importingPdfCite
+                                      ? "导入中…"
+                                      : "+ 引用 PDF"}
+                                  </button>
+                                </>
+                              )}
+                            </div>
                             {relations?.outgoing?.length ? (
                               relations.outgoing
                                 .slice(0, 12)
@@ -2218,63 +2442,95 @@ export default function App() {
                         </>
                       )}
                       {contextTab === "ai" && (
-                        <>
-                          {status?.capabilities?.noteOptimization &&
-                            t.note.owner !== "paperdesk" && (
-                              <section>
-                                <h3>AI 协同整理</h3>
-                                <p>
-                                  结合关联参考笔记回答文中批注、补全推导或拆分独立子笔记，结果先进入「待审稿」。
-                                </p>
-                                <button
-                                  className="primary"
-                                  style={{ width: "100%" }}
-                                  onClick={() => setOptimizing(t.note)}
-                                >
-                                  <Sparkles size={14} /> 交给 AI 优化此笔记
-                                </button>
-                              </section>
-                            )}
-                          {Boolean(t.note.metadata.kb_source) && (
-                            <section>
-                              <h3>材料来源</h3>
-                              <p>
-                                {(t.note.metadata.kb_source as any).paperdesk
-                                  ? `${(t.note.metadata.kb_source as any).paperdesk.title} · PDF 第 ${(t.note.metadata.kb_source as any).paperdesk.page} 页`
-                                  : String(
-                                      (t.note.metadata.kb_source as any).kind,
-                                    )}
-                              </p>
-                              {(t.note.metadata.kb_source as any).paperdesk && (
-                                <button
-                                  className="secondary"
-                                  onClick={() => {
-                                    const source = t.note.metadata
-                                      .kb_source as any;
-                                    void openResolvedExternal(
-                                      async () =>
-                                        (
-                                          await api(
-                                            "GET",
-                                            `/paperdesk/source?sourceId=${encodeURIComponent(source.id)}`,
-                                          )
-                                        ).url,
-                                    ).catch((e) => notify(e.message, true));
-                                  }}
-                                >
-                                  回到纸间原页
-                                  <ArrowUpRight size={13} />
-                                </button>
-                              )}
-                            </section>
+                        <NoteSidebarChat
+                          vaultId={status.vault.id}
+                          note={t.note}
+                          selection={editorSelection}
+                          relatedNotesList={[
+                            ...new Map<string, { path: string; title: string }>(
+                              [
+                                ...(relations?.outgoing || [])
+                                  .filter(
+                                    (link: any) =>
+                                      link.kind === "note" && link.resolved,
+                                  )
+                                  .map(
+                                    (
+                                      link: any,
+                                    ): [
+                                      string,
+                                      { path: string; title: string },
+                                    ] => {
+                                      const matched = notes.find(
+                                        (n) => n.path === link.to_ref,
+                                      );
+                                      return [
+                                        link.to_ref,
+                                        {
+                                          path: link.to_ref,
+                                          title:
+                                            matched?.title ||
+                                            link.label ||
+                                            link.to_ref,
+                                        },
+                                      ];
+                                    },
+                                  ),
+                                ...(relations?.incoming || []).map(
+                                  (
+                                    link: any,
+                                  ): [
+                                    string,
+                                    { path: string; title: string },
+                                  ] => {
+                                    const matched = notes.find(
+                                      (n) => n.path === link.from_path,
+                                    );
+                                    return [
+                                      link.from_path,
+                                      {
+                                        path: link.from_path,
+                                        title: matched?.title || link.from_path,
+                                      },
+                                    ];
+                                  },
+                                ),
+                              ].filter(([refPath]) => refPath !== t.note.path),
+                            ).values(),
+                          ]}
+                          enabled={Boolean(
+                            status?.capabilities?.noteChat ??
+                              status?.capabilities?.codexCli ??
+                              status?.capabilities?.antigravityCli,
                           )}
-                          <div className="context-note">
-                            <span>留一点余地，给下一次理解。</span>
-                            <p>
-                              工作中的笔记可以有疑问。确认过的来源、推导过程和适用条件，比一份看似完整的结论更有用。
-                            </p>
-                          </div>
-                        </>
+                          canOptimize={Boolean(
+                            status?.capabilities?.noteOptimization &&
+                              t.note.owner !== "paperdesk",
+                          )}
+                          capabilities={status?.capabilities || {}}
+                          onBeforeSend={async () => {
+                            const currentTab = tabs.current[active];
+                            if (
+                              currentTab?.dirty &&
+                              currentTab.status !== "conflict"
+                            ) {
+                              await flushPath(active);
+                            }
+                          }}
+                          onInsertAtCursor={(text) => {
+                            editor.current?.insertAtCursor(text);
+                            notify("已插入到笔记当前位置");
+                          }}
+                          onAppendToNote={(text) => {
+                            editor.current?.append(text);
+                            notify("已追加到笔记末尾");
+                          }}
+                          onConvertToOptimize={(instruction) => {
+                            setOptimizeInstruction(instruction);
+                            setOptimizing(t.note);
+                          }}
+                          notify={notify}
+                        />
                       )}
                     </div>
                   </aside>
@@ -2326,15 +2582,54 @@ export default function App() {
         />
       )}
       {attachment && (
-        <Modal title={attachment.label} onClose={() => setAttachment(null)}>
-          <img
-            src={assetUrl(attachment.assetPath)}
-            alt={attachment.label}
-            style={{ maxWidth: "100%" }}
-          />
-          <p style={{ overflowWrap: "anywhere" }}>
-            SHA-256: {attachment.sha256}
-          </p>
+        <Modal
+          title={attachment.label}
+          wide={Boolean(attachment.isPdf)}
+          onClose={() => setAttachment(null)}
+        >
+          {attachment.isPdf ? (
+            <>
+              <iframe
+                className="pdf-preview-frame"
+                title={attachment.label}
+                src={
+                  assetUrl(attachment.assetPath) +
+                  (attachment.page ? `#page=${attachment.page}` : "")
+                }
+              />
+              <footer className="modal-footer">
+                {window.workbench?.openAsset && (
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() =>
+                      void window.workbench!.openAsset!(attachment.assetPath)
+                    }
+                  >
+                    系统打开
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={() => setAttachment(null)}
+                >
+                  关闭
+                </button>
+              </footer>
+            </>
+          ) : (
+            <>
+              <img
+                src={assetUrl(attachment.assetPath)}
+                alt={attachment.label}
+                style={{ maxWidth: "100%" }}
+              />
+              <p style={{ overflowWrap: "anywhere" }}>
+                SHA-256: {attachment.sha256}
+              </p>
+            </>
+          )}
         </Modal>
       )}
       {creation && (
@@ -2344,7 +2639,19 @@ export default function App() {
           initialTitle={creation.parent?.title}
           child={Boolean(creation.parent)}
           onCreate={addNote}
+          onImport={(selectedFolder) => {
+            setCreation(null);
+            startImport(selectedFolder);
+          }}
           onClose={() => setCreation(null)}
+        />
+      )}
+      {importingNotesFolder !== null && (
+        <ImportNoteDialog
+          folders={folders}
+          initialFolder={importingNotesFolder}
+          onImport={importMarkdownNotes}
+          onClose={() => setImportingNotesFolder(null)}
         />
       )}
       <div
@@ -2359,12 +2666,25 @@ export default function App() {
           if (event.key === "ArrowUp" || event.key === "ArrowDown") {
             event.preventDefault();
             const buttons = [...event.currentTarget.querySelectorAll("button")];
-            buttons
-              .find((button) => button !== document.activeElement)
-              ?.focus();
+            if (!buttons.length) return;
+            const currentIndex = buttons.indexOf(
+              document.activeElement as HTMLButtonElement,
+            );
+            const delta = event.key === "ArrowDown" ? 1 : -1;
+            const nextIndex =
+              currentIndex < 0
+                ? 0
+                : (currentIndex + delta + buttons.length) % buttons.length;
+            buttons[nextIndex]?.focus();
           }
         }}
       >
+        <button
+          role="menuitem"
+          onClick={() => void chooseFolderAction("import")}
+        >
+          <FileUp size={15} /> 导入 Markdown 到此文件夹
+        </button>
         <button
           role="menuitem"
           onClick={() => void chooseFolderAction("rename")}
@@ -2428,12 +2748,18 @@ export default function App() {
           note={optimizing}
           notes={scopedNotes}
           scope={effectiveScope}
+          capabilities={status?.capabilities || {}}
+          initialInstruction={optimizeInstruction}
           saveSelected={async (paths) => {
             await Promise.all(paths.map(flushNoteAction));
           }}
-          onClose={() => setOptimizing(null)}
+          onClose={() => {
+            setOptimizing(null);
+            setOptimizeInstruction("");
+          }}
           onStarted={(job) => {
             setOptimizing(null);
+            setOptimizeInstruction("");
             setJobs((current) => [
               job,
               ...current.filter((item) => item.id !== job.id),
@@ -2738,6 +3064,7 @@ export default function App() {
         onOpenSplit={(path) => void openSplitNote(path)}
         onToggleTheme={toggleQuickTheme}
         onNewNote={startCreate}
+        onImportNote={() => startImport()}
         onNewFolder={() => setFolderCreating(true)}
         onNavigate={(next) => void navigate(next)}
         onRefresh={() =>
