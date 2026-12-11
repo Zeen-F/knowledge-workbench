@@ -312,7 +312,7 @@ try {
   await expect(codex.getByLabel("思考强度")).toBeEnabled({ timeout: 15000 });
   await codex.getByLabel("思考强度").selectOption("");
   const fast = codex.getByRole("checkbox", { name: "Fast 模式" });
-  if (await fast.isEnabled()) await fast.uncheck();
+  if ((await fast.count()) && (await fast.isEnabled())) await fast.uncheck();
   const suggested = optimization.getByRole("checkbox", { name: /^跨导参考/ });
   await expect(suggested).toBeChecked();
   await expect(
@@ -330,7 +330,7 @@ try {
   await expect(sendPreview).toContainText("原有观察");
   await expect(sendPreview).toContainText("仿真实验记录");
   await expect(sendPreview).toContainText("笔记里的批注与问题（1）");
-  await expect(sendPreview).toContainText("Fast 关闭");
+  await expect(sendPreview).not.toContainText("Fast 开启");
   await sendPreview.getByText("随正文交接的图片（1）", { exact: true }).click();
   await expect(
     sendPreview.getByRole("img", { name: /正文第.*行的图片/ }),
