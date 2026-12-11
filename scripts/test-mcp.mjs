@@ -88,9 +88,10 @@ try {
   );
   const tools = (await client.listTools()).tools;
   assert.equal(client.getServerVersion().version, manifest.version);
-  assert.equal(tools.length, 9);
+  assert.equal(tools.length, 10);
+  assert.ok(tools.some((t) => t.name === "workbench_read_source_figures"));
   const open = tools.find((t) => t.name === "workbench_open");
-  assert.equal(open.title, "打开知识工作台");
+  assert.equal(open.title, "打开萃思");
   assert.deepEqual(open._meta["openai/ui"].entrypoints, [
     { type: "global" },
     { type: "thread" },

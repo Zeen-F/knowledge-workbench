@@ -120,3 +120,61 @@ export function decodeBase64(value: string) {
   detectImage(bytes);
   return bytes;
 }
+export function validateSafeSvg(bytes: Buffer): string {
+  if (!bytes.length || bytes.length > 5 * 1024 * 1024)
+    throw new AppError("SVG 图片必须小于 5 MiB", 413);
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+      bytes,
+    );
+  } catch {
+    throw new AppError("SVG 须使用 UTF-8 编码");
+  }
+  const trimmed = text.trim();
+  if (
+    !/^(?:<\?xml[\s\S]*?\?>\s*)?(?:<!--[\s\S]*?-->\s*)*<svg\b/i.test(trimmed) ||
+    !/<\/svg>\s*$/i.test(trimmed)
+  )
+    throw new AppError("无效的 SVG 文件");
+  if (
+    /<!\s*(?:DOCTYPE|ENTITY)\b/i.test(trimmed) ||
+    /<\s*(?:script|foreignObject|iframe|object|embed)\b/i.test(trimmed) ||
+    /\bon[a-z]+\s*=/i.test(trimmed) ||
+    /(?:javascript|vbscript)\s*:|data\s*:\s*text\/html/i.test(trimmed) ||
+    /(?:href|xlink:href)\s*=\s*["']\s*(?:https?:|file:|\/\/)/i.test(trimmed) ||
+    /url\s*\(\s*["']?\s*(?:https?:|file:|\/\/)/i.test(trimmed)
+  )
+    throw new AppError("SVG 包含不安全内容，仅允许静态矢量图形", 400);
+  return text;
+}
+export function detectDocument(bytes: Buffer, filename: string) {
+  const ext = path.extname(filename).toLowerCase();
+  if (ext === ".pdf") {
+    if (!bytes.length || bytes.length > 50 * 1024 * 1024)
+      throw new AppError("PDF 文件必须小于 50 MiB", 413);
+    if (!bytes.subarray(0, 5).equals(Buffer.from("%PDF-")))
+      throw new AppError("无效的 PDF 文件");
+    return {
+      kind: "pdf" as const,
+      mime: "application/pdf" as const,
+      ext: "pdf",
+    };
+  }
+  if (ext === ".md" || ext === ".markdown" || ext === ".txt") {
+    if (!bytes.length || bytes.length > 25 * 1024 * 1024)
+      throw new AppError("文本文档必须小于 25 MiB", 413);
+    try {
+      new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    } catch {
+      throw new AppError("Markdown / 文本文档须使用 UTF-8 编码");
+    }
+    return {
+      kind: "markdown" as const,
+      mime:
+        ext === ".txt" ? ("text/plain" as const) : ("text/markdown" as const),
+      ext: ext === ".txt" ? "txt" : "md",
+    };
+  }
+  throw new AppError("仅支持导入 .md、.markdown、.txt 和 .pdf 文档");
+}

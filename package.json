@@ -1,7 +1,7 @@
 {
   "name": "knowledge-workbench",
-  "version": "0.1.0-alpha.7",
-  "description": "Windows 与 macOS 模拟 IC 学习、写作与知识整理工作台",
+  "version": "0.1.0-alpha.8",
+  "description": "萃思（Distillory）— Windows 与 macOS 模拟 IC 学习、写作与知识整理工作台",
   "private": true,
   "type": "module",
   "main": "desktop/main.mjs",
@@ -42,7 +42,7 @@
   },
   "build": {
     "appId": "com.zeen.knowledgeworkbench",
-    "productName": "Knowledge Workbench",
+    "productName": "Distillory",
     "directories": {
       "output": "release"
     },
@@ -63,7 +63,7 @@
     "win": {
       "target": "nsis",
       "signExecutable": false,
-      "artifactName": "KnowledgeWorkbench-${version}-win-${arch}.${ext}"
+      "artifactName": "Distillory-${version}-win-${arch}.${ext}"
     },
     "nsis": {
       "include": "desktop/installer.nsh",
@@ -73,21 +73,19 @@
       "deleteAppDataOnUninstall": false
     },
     "dmg": {
-      "title": "知识工作台 ${version}"
+      "title": "萃思 ${version}"
     },
     "mac": {
-      "executableName": "知识工作台",
       "icon": "packaging/macos-icon.png",
       "extendInfo": {
-        "CFBundleDisplayName": "知识工作台",
-        "CFBundleExecutable": "Knowledge Workbench"
+        "CFBundleDisplayName": "萃思"
       },
       "target": [
         "dmg",
         "zip"
       ],
       "category": "public.app-category.productivity",
-      "artifactName": "KnowledgeWorkbench-${version}-mac-${arch}.${ext}",
+      "artifactName": "Distillory-${version}-mac-${arch}.${ext}",
       "identity": "-",
       "hardenedRuntime": false,
       "notarize": false

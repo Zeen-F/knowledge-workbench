@@ -1,4 +1,4 @@
-/* 知识工作台 V2 · 工程知识库双主题设计系统（素纸 Paper / 墨夜 Ink） */
+/* 萃思（Distillory）V2 · 工程知识库双主题设计系统（素纸 Paper / 墨夜 Ink） */
 :root,
 :root[data-theme="paper"] {
   --ink: #191c20;
@@ -197,8 +197,8 @@ nav button.active,
 .notes-heading,
 .sidebar-footer > div,
 .status-bar,
-.context-panel p,
-.context-panel h3,
+.context-panel section:not(.note-chat-panel) > p,
+.context-panel section:not(.note-chat-panel) > h3,
 .context-note span,
 .capture-info small,
 .quick-thought footer > span,

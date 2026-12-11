@@ -3,11 +3,17 @@ import {
   MAX_OPTIMIZATION_REFERENCES,
   type BatchPreview,
   type Job,
+  type LocalAiEngine,
   type NoteOptimizationInput,
   type NoteSummary,
 } from "../shared/contracts";
 import { api, type ApiError } from "./client";
-import { Modal, codexCliLabels, useCodexCliStatus } from "./Panels";
+import {
+  Modal,
+  antigravityCliLabels,
+  codexCliLabels,
+  useAiCliStatus,
+} from "./Panels";
 import { isFormalNote } from "./note-navigation";
 import type { CodexOptions } from "../shared/codex-options";
 import { CodexOptionsFields, CodexOptionsSummary } from "./CodexOptions";
@@ -30,6 +36,8 @@ export function NoteOptimization({
   note,
   notes,
   scope,
+  capabilities = {},
+  initialInstruction = "",
   saveSelected,
   onStarted,
   onClose,
@@ -37,6 +45,8 @@ export function NoteOptimization({
   note: NoteSummary;
   notes: NoteSummary[];
   scope: NoteOptimizationInput["scope"];
+  capabilities?: Record<string, boolean>;
+  initialInstruction?: string;
   saveSelected: (paths: string[]) => Promise<void>;
   onStarted: (job: Job) => void;
   onClose: () => void;
@@ -56,14 +66,22 @@ export function NoteOptimization({
   const [selected, setSelected] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState("");
-  const [instruction, setInstruction] = useState("");
+  const [instruction, setInstruction] = useState(initialInstruction);
   const [preview, setPreview] = useState<{
     data: BatchPreview;
     requestId: string;
   } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const cli = useCodexCliStatus(true, true);
+  const hasCodex = capabilities.codexCli !== false;
+  const hasAntigravity = Boolean(capabilities.antigravityCli);
+  const [engine, setEngine] = useState<LocalAiEngine>(
+    hasCodex ? "codex-cli" : "antigravity-cli",
+  );
+  const cli = useAiCliStatus(engine, true, true);
+  const activeLabels =
+    engine === "antigravity-cli" ? antigravityCliLabels : codexCliLabels;
+  const engineLabel = engine === "antigravity-cli" ? "Antigravity" : "Codex";
   const [pickedCodex, setPickedCodex] = useState<CodexOptions>();
   const codexOptions = pickedCodex ?? cli.defaults;
   const [researchSelection, setResearchSelection] =
@@ -138,6 +156,7 @@ export function NoteOptimization({
         scope,
         referencePaths: selected,
         instruction: instruction.trim(),
+        executor: engine,
         codexOptions: preview ? preview.data.codexOptions : codexOptions,
         ...(researchSelection.id !== "general"
           ? { researchProfile: researchSelection }
@@ -169,7 +188,7 @@ export function NoteOptimization({
 
   return (
     <Modal
-      title="交给 Codex 优化"
+      title="AI 优化笔记"
       wide
       onClose={() => {
         if (!busy) onClose();
@@ -182,13 +201,20 @@ export function NoteOptimization({
       {preview?.data.noteRevision ? (
         <section className="optimization-preview" aria-label="发送内容预览">
           <p>
-            本机 Codex 将收到这篇笔记和 {preview.data.references.length}{" "}
+            本机 {engineLabel} 将收到这篇笔记和 {preview.data.references.length}{" "}
             篇已选参考的正文，以及目标笔记的{" "}
             {preview.data.noteRevision.images?.length ?? 0} 张图片。整理方案：
             {researchProfileLabel(preview.data.researchProfile)}
             。优化稿会进入「待审稿」。
           </p>
-          <AiGuidanceCard profile={preview.data.researchProfile} />
+          <AiGuidanceCard
+            profile={preview.data.researchProfile}
+            executorLabel={
+              engine === "antigravity-cli"
+                ? "本机 Antigravity CLI"
+                : "本机 Codex CLI"
+            }
+          />
           {preview.data.codexOptions && (
             <CodexOptionsSummary
               value={preview.data.codexOptions}
@@ -263,7 +289,30 @@ export function NoteOptimization({
         </section>
       ) : (
         <>
+          {(hasCodex || hasAntigravity) && (
+            <label>
+              AI 引擎
+              <select
+                value={engine}
+                disabled={busy}
+                onChange={(event) => {
+                  setPickedCodex(undefined);
+                  setEngine(event.target.value as LocalAiEngine);
+                }}
+              >
+                {hasCodex && <option value="codex-cli">本机 Codex CLI</option>}
+                {hasAntigravity && (
+                  <option value="antigravity-cli">本机 Antigravity CLI</option>
+                )}
+              </select>
+            </label>
+          )}
           <CodexOptionsFields
+            title={
+              engine === "antigravity-cli"
+                ? "Antigravity CLI 运行设置"
+                : "Codex CLI 运行设置"
+            }
             catalog={cli.catalog}
             value={codexOptions}
             disabled={busy || cli.state === "checking"}
@@ -306,7 +355,14 @@ export function NoteOptimization({
               </select>
             </label>
           )}
-          <AiGuidanceCard profile={activeProfile} />
+          <AiGuidanceCard
+            profile={activeProfile}
+            executorLabel={
+              engine === "antigravity-cli"
+                ? "本机 Antigravity CLI"
+                : "本机 Codex CLI"
+            }
+          />
           <label>
             优化要求（可选）
             <textarea
@@ -378,7 +434,7 @@ export function NoteOptimization({
         </>
       )}
       <div className="executor-status">
-        <span role="status">{codexCliLabels[cli.state]}</span>
+        <span role="status">{activeLabels[cli.state]}</span>
         {cli.state !== "checking" &&
           (!cli.catalog || cli.state !== "ready") && (
             <button className="secondary" onClick={cli.recheck}>
@@ -414,7 +470,11 @@ export function NoteOptimization({
           }
           onClick={() => void advance()}
         >
-          {busy ? "正在准备…" : preview ? "确认并交给 Codex" : "预览发送内容"}
+          {busy
+            ? "正在准备…"
+            : preview
+              ? `确认并交给 ${engineLabel}`
+              : "预览发送内容"}
         </button>
       </footer>
     </Modal>

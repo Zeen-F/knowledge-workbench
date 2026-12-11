@@ -5,6 +5,7 @@ plugins/knowledge-workbench/ui/workbench.html
 release/
 .local/
 output/
+work/
 test-results/
 playwright-report/
 *.log

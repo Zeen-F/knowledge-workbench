@@ -9,6 +9,7 @@ type LiveReview = {
   previous?: ReviewTurnProgress;
   onDispatch: () => void;
   onProgress: (progress: ReviewTurnProgress) => void;
+  onRetry?: (retrying: boolean) => void;
 };
 export type ReviewConversation = {
   workspace: string;
@@ -142,7 +143,7 @@ class CodexStdio {
     await this.request("initialize", {
       clientInfo: {
         name: "knowledge-workbench",
-        title: "Knowledge Workbench",
+        title: "萃思 · Distillory",
         version: "0.1",
       },
       capabilities: { experimentalApi: true },
@@ -355,12 +356,37 @@ export async function runCodexReview(
       client.onClose = reject;
       client.onEvent = (method, params) => {
         if (params?.threadId !== threadId) return;
-        if (method === "turn/started") bindTurn(params.turn?.id);
+        if (method === "turn/started") {
+          live.onRetry?.(false);
+          bindTurn(params.turn?.id);
+        }
         if (method === "turn/completed") {
+          live.onRetry?.(false);
           if (params.turn?.id && (!turnId || params.turn.id === turnId)) {
             bindTurn(params.turn.id);
             resolve(params.turn);
           }
+          return;
+        }
+        if (method === "error") {
+          if (params?.willRetry) {
+            live.onRetry?.(true);
+            return;
+          }
+          live.onRetry?.(false);
+          const detail =
+            typeof params?.error?.message === "string" &&
+            params.error.message.trim()
+              ? params.error.message.trim().slice(0, 300)
+              : "";
+          reject(
+            new AppError(
+              detail
+                ? "Codex 报告错误：" + detail
+                : "Codex 报告错误；请核对连接或本轮状态。",
+              502,
+            ),
+          );
           return;
         }
         if (!turnId || params.turnId !== turnId) return;
@@ -368,12 +394,14 @@ export async function runCodexReview(
           method === "item/agentMessage/delta" &&
           typeof params.delta === "string"
         ) {
+          live.onRetry?.(false);
           const earlier = items.get(params.itemId) || "";
           text = (earlier + params.delta).slice(0, maxAnswer);
           items.set(params.itemId, text);
           update(!earlier);
         }
         if (method === "item/completed" && params.item) {
+          live.onRetry?.(false);
           const result = itemText(params.item);
           if (result) {
             text = result.slice(0, maxAnswer);
@@ -413,8 +441,24 @@ export async function runCodexReview(
       ).slice(0, maxAnswer);
       update(true);
       signal?.throwIfAborted();
-      if (completed.status !== "completed" || !text.trim())
-        throw new AppError("Codex 未完成本轮回复。可核对后重试。", 502);
+      if (completed.status === "interrupted") {
+        const abortError = new Error("Codex 本轮回复已停止");
+        abortError.name = "AbortError";
+        throw abortError;
+      }
+      if (completed.status !== "completed" || !text.trim()) {
+        const detail =
+          typeof (completed as any)?.error?.message === "string" &&
+          (completed as any).error.message.trim()
+            ? (completed as any).error.message.trim().slice(0, 300)
+            : "";
+        throw new AppError(
+          detail
+            ? "Codex 未完成本轮回复：" + detail
+            : "Codex 未完成本轮回复。可核对后重试。",
+          502,
+        );
+      }
       return text.trim();
     } finally {
       clearTimeout(timer);

@@ -20,6 +20,7 @@ import { noteColorStyle } from "../shared/note-colors";
 import { noteInlineSpans } from "./note-color-editing";
 
 export const finishPreviewPointerSelection = StateEffect.define<null>();
+export const editInteractiveLine = StateEffect.define<number | null>();
 
 const previewPointerRelease = ViewPlugin.fromClass(
   class {
@@ -91,6 +92,7 @@ class Rendered extends WidgetType {
     readonly html: string,
     readonly sourceStart: number,
     readonly layout: "inline" | "block" | "image" = "inline",
+    readonly explicitEdit: boolean = false,
   ) {
     super();
   }
@@ -98,12 +100,14 @@ class Rendered extends WidgetType {
     return (
       other.html === this.html &&
       other.sourceStart === this.sourceStart &&
-      other.layout === this.layout
+      other.layout === this.layout &&
+      other.explicitEdit === this.explicitEdit
     );
   }
   toDOM(view: EditorView) {
+    const doc = view.dom.ownerDocument;
     const block = this.layout === "block";
-    const node = view.dom.ownerDocument.createElement(block ? "div" : "span");
+    const node = doc.createElement(block ? "div" : "span");
     node.className = block
       ? "md-rendered"
       : this.layout === "image"
@@ -112,6 +116,65 @@ class Rendered extends WidgetType {
     node.innerHTML = block
       ? this.html
       : this.html.replace(/^<p>/, "").replace(/<\/p>\s*$/, "");
+    if (this.layout === "image" || this.explicitEdit) {
+      node.contentEditable = "false";
+      const keepRendered = (event: Event) => {
+        if ((event.target as HTMLElement | null)?.closest("a")) return;
+        event.stopPropagation();
+      };
+      node.addEventListener("mousedown", keepRendered);
+      node.addEventListener("pointerdown", keepRendered);
+      if (this.layout === "image") {
+        const img = node.querySelector("img");
+        const openPreview = (event: Event) => {
+          if (!img?.getAttribute("src")) return;
+          event.preventDefault();
+          event.stopPropagation();
+          node.dispatchEvent(
+            new CustomEvent("kwb-image-preview", {
+              bubbles: true,
+              detail: { src: img.src, alt: img.alt || "" },
+            }),
+          );
+        };
+        if (img) img.addEventListener("dblclick", openPreview);
+        const actions = doc.createElement("span");
+        actions.className = "md-image-actions";
+        if (img) {
+          const zoomBtn = doc.createElement("button");
+          zoomBtn.type = "button";
+          zoomBtn.textContent = "放大";
+          zoomBtn.addEventListener("click", openPreview);
+          actions.append(zoomBtn);
+        }
+        const editBtn = doc.createElement("button");
+        editBtn.type = "button";
+        editBtn.textContent = "编辑路径";
+        editBtn.addEventListener("click", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          view.dispatch({
+            effects: editInteractiveLine.of(this.sourceStart),
+            selection: { anchor: this.sourceStart },
+          });
+          view.focus();
+        });
+        actions.append(editBtn);
+        node.append(actions);
+        return node;
+      }
+      node.addEventListener("dblclick", (event) => {
+        if ((event.target as HTMLElement).closest("a, button")) return;
+        event.preventDefault();
+        event.stopPropagation();
+        view.dispatch({
+          effects: editInteractiveLine.of(this.sourceStart),
+          selection: { anchor: this.sourceStart },
+        });
+        view.focus();
+      });
+      return node;
+    }
     node.addEventListener("dblclick", (event) => {
       if ((event.target as HTMLElement).closest("a")) return;
       view.dispatch({ selection: { anchor: this.sourceStart } });
@@ -119,8 +182,161 @@ class Rendered extends WidgetType {
     });
     return node;
   }
-  ignoreEvent() {
+  ignoreEvent(event: Event) {
+    if (this.layout === "image" || this.explicitEdit) {
+      return !(event.target as HTMLElement | null)?.closest("a");
+    }
     return false;
+  }
+}
+
+let interactiveFrameSeq = 0;
+
+class InteractiveEmbedWidget extends WidgetType {
+  private onMessage?: (event: MessageEvent) => void;
+  private win?: Window | null;
+
+  constructor(
+    readonly file: string,
+    readonly label: string,
+    readonly target: string,
+    readonly sourceStart: number,
+  ) {
+    super();
+  }
+  eq(other: InteractiveEmbedWidget) {
+    return (
+      other.file === this.file &&
+      other.label === this.label &&
+      other.target === this.target &&
+      other.sourceStart === this.sourceStart
+    );
+  }
+  toDOM(view: EditorView) {
+    const doc = view.dom.ownerDocument;
+    const win = doc.defaultView;
+    const wrapper = doc.createElement("div");
+    wrapper.className = "md-rendered md-interactive-embed";
+    wrapper.contentEditable = "false";
+    const keepRendered = (event: Event) => {
+      if ((event.target as HTMLElement | null)?.closest("a")) return;
+      event.stopPropagation();
+    };
+    wrapper.addEventListener("mousedown", keepRendered);
+    wrapper.addEventListener("pointerdown", keepRendered);
+
+    const header = doc.createElement("div");
+    header.className = "interactive-embed-header";
+
+    const badge = doc.createElement("span");
+    badge.className = "interactive-embed-badge";
+    badge.textContent = "互动演示";
+    header.append(badge);
+
+    const link = doc.createElement("a");
+    link.className = "interactive-embed-link";
+    link.href = this.target;
+    link.textContent = this.label;
+    header.append(link);
+
+    const controls = doc.createElement("span");
+    controls.className = "interactive-embed-controls";
+
+    const canInline = typeof window !== "undefined" && !window.workbench?.panel;
+    let body: HTMLDivElement | undefined;
+    let toggle: HTMLButtonElement | undefined;
+
+    if (canInline) {
+      toggle = doc.createElement("button");
+      toggle.type = "button";
+      toggle.className = "interactive-embed-toggle";
+      toggle.textContent = "收起";
+      controls.append(toggle);
+    }
+
+    const editBtn = doc.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "interactive-embed-edit";
+    editBtn.textContent = "编辑链接";
+    editBtn.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      view.dispatch({
+        effects: editInteractiveLine.of(this.sourceStart),
+        selection: { anchor: this.sourceStart },
+      });
+      view.focus();
+    });
+    controls.append(editBtn);
+    header.append(controls);
+    wrapper.append(header);
+
+    if (canInline && toggle) {
+      const frameId = `kwb-embed-${++interactiveFrameSeq}`;
+      body = doc.createElement("div");
+      body.className = "interactive-embed-body";
+      const iframe = doc.createElement("iframe");
+      iframe.className = "interactive-embed-frame";
+      iframe.setAttribute("sandbox", "allow-scripts");
+      iframe.setAttribute("loading", "lazy");
+      iframe.title = this.label;
+      iframe.src =
+        "/api/assets/interactive-embed?" +
+        new URLSearchParams({
+          path: this.file,
+          target: this.target,
+          frame: frameId,
+        }).toString();
+      body.append(iframe);
+      wrapper.append(body);
+
+      const handleMessage = (event: MessageEvent) => {
+        if (
+          event.source !== iframe.contentWindow ||
+          event.data?.type !== "kwb-interactive-height" ||
+          event.data?.frameId !== frameId
+        )
+          return;
+        const height = Number(event.data.height);
+        if (Number.isFinite(height) && height > 0) {
+          iframe.style.height = `${Math.min(760, Math.max(88, Math.ceil(height) + 8))}px`;
+        }
+      };
+      this.onMessage = handleMessage;
+      this.win = win;
+      win?.addEventListener("message", handleMessage);
+
+      toggle.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        const collapsed = body!.hidden;
+        body!.hidden = !collapsed;
+        toggle!.textContent = collapsed ? "收起" : "展开";
+      });
+    }
+
+    header.addEventListener("dblclick", (event) => {
+      if ((event.target as HTMLElement).closest("a, button")) return;
+      event.stopPropagation();
+      view.dispatch({
+        effects: editInteractiveLine.of(this.sourceStart),
+        selection: { anchor: this.sourceStart },
+      });
+      view.focus();
+    });
+    return wrapper;
+  }
+  destroy() {
+    if (this.onMessage && this.win) {
+      this.win.removeEventListener("message", this.onMessage);
+      this.onMessage = undefined;
+      this.win = undefined;
+    }
+  }
+  ignoreEvent(event: Event) {
+    const target = event.target as HTMLElement | null;
+    if (target?.closest("a")) return false;
+    return true;
   }
 }
 
@@ -134,6 +350,7 @@ type CandidateSpan = { from: number; to: number };
 type Preview = {
   candidates: readonly Candidate[];
   revealed: readonly CandidateSpan[];
+  editingInteractive: number | null;
   decorations: DecorationSet;
 };
 type Renderers = {
@@ -232,7 +449,10 @@ export function previewField(
   file: string,
   renderers: Renderers = { markdown: renderMarkdown, math: renderMath },
 ) {
-  const create = (state: EditorState): Preview => {
+  const create = (
+    state: EditorState,
+    editingInteractive: number | null = null,
+  ): Preview => {
     const content = state.doc.toString(),
       ranges: Range<Decoration>[] = [],
       candidates: Candidate[] = [],
@@ -253,12 +473,22 @@ export function previewField(
       });
     };
     const fm = content.match(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---/);
-    if (fm)
-      block(
-        0,
-        fm[0].length,
-        '<div class="properties-fold">◇ 笔记属性 <span>双击编辑</span></div>',
-      );
+    if (fm) {
+      occupied.push({ from: 0, to: fm[0].length });
+      if (editingInteractive !== 0) {
+        ranges.push(
+          Decoration.replace({
+            widget: new Rendered(
+              '<div class="properties-fold">◇ 笔记属性 <span>双击编辑</span></div>',
+              0,
+              "block",
+              true,
+            ),
+            block: true,
+          }).range(0, fm[0].length),
+        );
+      }
+    }
     for (const match of content.matchAll(
       /^(```+|~~~+)[^\n]*\n[\s\S]*?^\1\s*$/gm,
     )) {
@@ -347,17 +577,37 @@ export function previewField(
       ) {
         // Keep the CodeMirror line around the image. A block replacement
         // adjacent to an empty line can split Chromium's IME composition.
-        const widget = new Rendered(
-          renderers.markdown(line.text, file),
-          line.from,
-          "image",
-        );
-        candidates.push({
-          from: line.from,
-          to: line.to,
-          ranges: [Decoration.replace({ widget }).range(line.from, line.to)],
-        });
+        if (editingInteractive !== line.from) {
+          const widget = new Rendered(
+            renderers.markdown(line.text, file),
+            line.from,
+            "image",
+            true,
+          );
+          ranges.push(Decoration.replace({ widget }).range(line.from, line.to));
+        }
         continue;
+      }
+      const interactiveLine = line.text.match(
+        /^\s*\[([^\]]+)\]\((?:<([^>]+)>|([^)\s]+))\)\s*$/,
+      );
+      if (interactiveLine) {
+        const label = interactiveLine[1];
+        const target = interactiveLine[2] || interactiveLine[3];
+        if (interactiveAttachmentName(target)) {
+          if (editingInteractive !== line.from) {
+            const widget = new InteractiveEmbedWidget(
+              file,
+              label,
+              target,
+              line.from,
+            );
+            ranges.push(
+              Decoration.replace({ widget }).range(line.from, line.to),
+            );
+          }
+          continue;
+        }
       }
       const inline: Range<Decoration>[] = [];
       while (
@@ -400,7 +650,7 @@ export function previewField(
             if (
               !/^child-note:[a-z0-9][a-z0-9-]{0,39}$/.test(target) &&
               !interactiveAttachmentName(target) &&
-              (!/\.md(?:#.*)?$/i.test(target) ||
+              (!/\.(?:md|pdf)(?:#.*)?$/i.test(target) ||
                 !localLinkTarget(target, file, "markdown"))
             )
               return false;
@@ -484,14 +734,49 @@ export function previewField(
       if (active === revealed.length || revealed[active].from > i)
         ranges.push(...candidates[i].ranges);
     }
-    return { candidates, revealed, decorations: Decoration.set(ranges, true) };
+    return {
+      candidates,
+      revealed,
+      editingInteractive,
+      decorations: Decoration.set(ranges, true),
+    };
   };
   return StateField.define<Preview>({
-    create,
+    create: (state) => create(state, null),
     update: (value, tr) => {
-      // Reparse after edits so block boundaries, widget offsets and mapped
-      // selections always refer to the new document, never stale coordinates.
-      if (tr.docChanged) return create(tr.state);
+      const editEffect = tr.effects.find((effect) =>
+        effect.is(editInteractiveLine),
+      );
+      let nextEditing = value.editingInteractive;
+      if (editEffect !== undefined) {
+        nextEditing = editEffect.value;
+      } else if (nextEditing !== null) {
+        const mapped = tr.changes.mapPos(nextEditing);
+        const docText = tr.state.doc.toString();
+        const fm =
+          mapped === 0
+            ? docText.match(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---/)
+            : null;
+        if (fm) {
+          const fmEnd = fm[0].length;
+          const staysInFm = tr.state.selection.ranges.some(
+            (range) => range.from >= 0 && range.to <= fmEnd,
+          );
+          nextEditing = staysInFm ? 0 : null;
+        } else {
+          const docLine = tr.state.doc.lineAt(
+            Math.min(mapped, tr.state.doc.length),
+          );
+          const staysOnLine = tr.state.selection.ranges.some(
+            (range) => range.from >= docLine.from && range.to <= docLine.to,
+          );
+          nextEditing = staysOnLine ? docLine.from : null;
+        }
+      }
+      // Reparse after edits or explicit interactive-edit transitions so block
+      // boundaries, widget offsets and mapped selections never go stale.
+      if (tr.docChanged || nextEditing !== value.editingInteractive)
+        return create(tr.state, nextEditing);
       // Coordinate hit testing must see the same line layout from the press
       // through the last drag event. A range stays in preview after release.
       if (tr.isUserEvent("select.pointer")) return value;

@@ -43,7 +43,7 @@ async function invoke(
   const panel = result._meta?.panel as any;
   if (result.isError || !panel || panel.error) {
     const error = new Error(
-      panel?.error || "宿主未返回面板数据，请重新打开知识工作台。",
+      panel?.error || "宿主未返回面板数据，请重新打开萃思。",
     );
     throw Object.assign(error, {
       code: panel?.code,
@@ -195,7 +195,7 @@ void start().catch((error) => {
   title.textContent =
     error.code === "SERVICE_UPGRADE_REQUIRED"
       ? "需要更新桌面工作台"
-      : "知识工作台暂时无法打开";
+      : "萃思暂时无法打开";
   const detail = document.createElement("p");
   detail.textContent = error.message;
   card.append(title, detail);

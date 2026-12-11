@@ -156,7 +156,7 @@ export async function importAndReturn(
     .filter({ hasText: "第 3 页" })
     .click();
   await expect(page.getByLabel("笔记编辑器")).toBeVisible();
-  await page.getByRole("tab", { name: "AI·来源", exact: true }).click();
+  await page.getByRole("tab", { name: "连接", exact: true }).click();
   await expect(page.locator(".context-panel")).toContainText("PDF 第 3 页");
   const image = page.locator(".cm-content img:not(.cm-widgetBuffer)").first();
   await expect(image).toBeVisible();

@@ -21,17 +21,20 @@ export function CodexOptionsFields({
   value,
   disabled,
   onChange,
+  title = "Codex CLI 运行设置",
 }: {
   catalog?: CodexCatalog;
   value: CodexOptions;
   disabled?: boolean;
   onChange: (options: CodexOptions) => void;
+  title?: string;
 }) {
   const model = catalog?.models.find((item) => item.id === value.model);
   const efforts = model?.efforts ?? reasoningEffortSchema.options;
+  const anyFast = !catalog || catalog.models.some((item) => item.supportsFast);
   return (
     <fieldset className="codex-options" disabled={disabled}>
-      <legend>Codex CLI 运行设置</legend>
+      <legend>{title}</legend>
       <div className="codex-options-fields">
         <label>
           模型
@@ -101,17 +104,19 @@ export function CodexOptionsFields({
             ))}
           </select>
         </label>
-        <label className="codex-fast-option">
-          <input
-            type="checkbox"
-            checked={value.fast}
-            disabled={model?.supportsFast === false}
-            onChange={(event) =>
-              onChange({ ...value, fast: event.target.checked })
-            }
-          />
-          Fast 模式
-        </label>
+        {anyFast && (
+          <label className="codex-fast-option">
+            <input
+              type="checkbox"
+              checked={value.fast}
+              disabled={model?.supportsFast === false}
+              onChange={(event) =>
+                onChange({ ...value, fast: event.target.checked })
+              }
+            />
+            Fast 模式
+          </label>
+        )}
       </div>
     </fieldset>
   );
@@ -125,13 +130,14 @@ export function CodexOptionsSummary({
   catalog?: CodexCatalog;
 }) {
   const model = catalog?.models.find((item) => item.id === value.model);
+  const showFast = model?.supportsFast ?? value.fast;
   return (
     <p className="muted">
       {model?.name || value.model || "CLI 默认模型"} ·{" "}
       {value.effort
         ? effortLabel[value.effort] + "（" + value.effort + "）"
-        : "默认思考强度"}{" "}
-      · Fast {value.fast ? "开启" : "关闭"}
+        : "默认思考强度"}
+      {showFast ? ` · Fast ${value.fast ? "开启" : "关闭"}` : ""}
     </p>
   );
 }

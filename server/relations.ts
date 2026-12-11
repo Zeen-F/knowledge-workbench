@@ -56,6 +56,10 @@ export function relatedNotes(vault: Vault, from: string) {
         sources
           .map((s) => JSON.parse(s.ref))
           .find((s) => s.assetPath === asset.path);
+      const isPdf = Boolean(
+        asset &&
+          (asset.mime === "application/pdf" || /\.pdf$/i.test(asset.path)),
+      );
       outgoing.set(key, {
         from_path: from,
         to_ref: key,
@@ -63,9 +67,18 @@ export function relatedNotes(vault: Vault, from: string) {
         kind: asset ? "asset" : "note",
         resolved: Boolean(resolved),
         label: asset
-          ? `图片附件 · ${source?.title || "笔记中的图片"}`
+          ? isPdf
+            ? `PDF 文档 · ${source?.document?.originalName || source?.title || path.posix.basename(asset.path)}`
+            : `图片附件 · ${source?.title || "笔记中的图片"}`
           : notes.find((n) => n.path === target)?.title || target,
-        ...(asset ? { sha256: asset.hash, assetPath: asset.path } : {}),
+        ...(asset
+          ? {
+              sha256: asset.hash,
+              assetPath: asset.path,
+              mime: asset.mime,
+              ...(isPdf ? { isPdf: true } : {}),
+            }
+          : {}),
       });
     }
     if (

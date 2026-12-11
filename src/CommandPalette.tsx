@@ -21,6 +21,7 @@ export function CommandPalette({
   onOpenSplit,
   onToggleTheme,
   onNewNote,
+  onImportNote,
   onNewFolder,
   onNavigate,
   onRefresh,
@@ -33,6 +34,7 @@ export function CommandPalette({
   onOpenSplit: (path: string) => void;
   onToggleTheme: () => void;
   onNewNote: () => void;
+  onImportNote?: () => void;
   onNewFolder: () => void;
   onNavigate: (view: "all" | "inbox" | "review") => void;
   onRefresh: () => void;
@@ -69,6 +71,17 @@ export function CommandPalette({
         detail: `命令 · ${primaryModifier} N`,
         run: () => onNewNote(),
       },
+      ...(onImportNote
+        ? [
+            {
+              id: "cmd:import-note",
+              kind: "command" as const,
+              title: "导入本地 Markdown 文件",
+              detail: "命令 · 导入到专题文件夹",
+              run: () => onImportNote(),
+            },
+          ]
+        : []),
       {
         id: "cmd:new-folder",
         kind: "command",

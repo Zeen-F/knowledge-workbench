@@ -56,7 +56,7 @@ try {
   );
   const tools = (await client.listTools()).tools;
   const opener = tools.find((t) => t.name === "workbench_open");
-  assert.equal(opener.title, "打开知识工作台");
+  assert.equal(opener.title, "打开萃思");
   const resource = await client.readResource({
     uri: opener._meta.ui.resourceUri,
   });

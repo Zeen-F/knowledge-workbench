@@ -26,6 +26,7 @@ import {
   detectImage,
   digest,
   decodeBase64,
+  validateSafeSvg,
 } from "./files.ts";
 import { openDatabase } from "./database.ts";
 import { Vault } from "./vault.ts";
@@ -34,13 +35,33 @@ import { Captures } from "./capture.ts";
 import { Processing } from "./processing.ts";
 import { Paperdesk } from "./paperdesk.ts";
 import { callProvider, validateProvider } from "./provider.ts";
-import { callCodexCli, codexCliCatalog, codexCliStatus } from "./codex-cli.ts";
+import {
+  callCodexCli,
+  callCodexNoteChat,
+  codexCliCatalog,
+  codexCliStatus,
+  type NoteChatRunner,
+} from "./codex-cli.ts";
+import {
+  antigravityCliStatusAndCatalog,
+  callAntigravityCli,
+  callAntigravityNoteChat,
+} from "./antigravity-cli.ts";
+import { NoteChatService } from "./note-chat.ts";
+import {
+  noteChatContextRequestSchema,
+  noteChatTurnInputSchema,
+} from "../shared/note-chat.ts";
 import {
   codexOptionsSchema,
   type CodexOptions,
 } from "../shared/codex-options.ts";
 import { paperdeskBody } from "./markdown.ts";
-import { readInteractiveAttachment } from "./interactive-attachments.ts";
+import {
+  INTERACTIVE_EMBED_HEADERS,
+  prepareEmbeddedInteractiveHtml,
+  readInteractiveAttachment,
+} from "./interactive-attachments.ts";
 import { relatedNotes } from "./relations.ts";
 import { RecoveryStore } from "./recovery.ts";
 import {
@@ -64,6 +85,7 @@ export type ServiceOptions = {
   encrypt?: (value: string) => Promise<string>;
   decrypt?: (value: string) => Promise<string>;
   desktop?: (action: string, taskId?: string) => Promise<any>;
+  noteChatRunner?: NoteChatRunner;
 };
 export async function startService(options: ServiceOptions) {
   // Reject invalid selections before opening a database or starting a service.
@@ -77,17 +99,24 @@ export async function startService(options: ServiceOptions) {
     options.dataDir,
     "codex-cli-defaults.json",
   );
-  const readCodexDefaults = (): CodexOptions | undefined => {
+  const antigravityDefaultsPath = path.join(
+    options.dataDir,
+    "antigravity-cli-defaults.json",
+  );
+  const readCliDefaults = (filePath: string): CodexOptions | undefined => {
     if (!options.desktop) return;
     try {
       return codexOptionsSchema.parse(
-        JSON.parse(fs.readFileSync(codexDefaultsPath, "utf8")),
+        JSON.parse(fs.readFileSync(filePath, "utf8")),
       );
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
       throw error;
     }
   };
+  const readCodexDefaults = () => readCliDefaults(codexDefaultsPath);
+  const readAntigravityDefaults = () =>
+    readCliDefaults(antigravityDefaultsPath);
   const db = options.vaultDir ? openDatabase(dataDir) : null;
   const vault =
     options.vaultDir && db ? new Vault(options.vaultDir, dataDir, db) : null;
@@ -119,8 +148,23 @@ export async function startService(options: ServiceOptions) {
           getProvider,
           options.desktop ? callCodexCli : undefined,
           readCodexDefaults,
+          options.desktop ? callAntigravityCli : undefined,
+          readAntigravityDefaults,
         )
       : null;
+  const noteChat = vault
+    ? new NoteChatService(
+        vault,
+        path.join(dataDir, "note-chat"),
+        options.noteChatRunner ??
+          (options.desktop
+            ? {
+                "codex-cli": callCodexNoteChat,
+                "antigravity-cli": callAntigravityNoteChat,
+              }
+            : undefined),
+      )
+    : null;
   const recoveryIssues = vault?.recoverMoves() || [];
   if (vault) {
     vault.scan();
@@ -154,7 +198,7 @@ export async function startService(options: ServiceOptions) {
     if (!options.dev)
       res.setHeader(
         "Content-Security-Policy",
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; frame-src 'none'; base-uri 'none'",
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; frame-src 'self'; base-uri 'none'",
       );
     next();
   });
@@ -180,7 +224,7 @@ export async function startService(options: ServiceOptions) {
     res.setHeader("Cache-Control", "no-store");
     next();
   });
-  app.use(express.json({ limit: "30mb" }));
+  app.use(express.json({ limit: "70mb" }));
   app.get("/api/status", (_req, res) =>
     res.json({
       service: PRODUCT,
@@ -193,7 +237,9 @@ export async function startService(options: ServiceOptions) {
         chooseVault: Boolean(options.desktop),
         plugin: Boolean(options.desktop),
         codexCli: Boolean(options.desktop),
+        antigravityCli: Boolean(options.desktop),
         noteOptimization: Boolean(options.desktop),
+        noteChat: Boolean(options.desktop || options.noteChatRunner),
         secureCredentials:
           options.secureStorage !== false &&
           Boolean(options.encrypt && options.decrypt),
@@ -347,6 +393,67 @@ export async function startService(options: ServiceOptions) {
       .status(201)
       .json(vault!.create(b.title, b.noteType, undefined, b.folder));
   });
+  app.post("/api/notes/import", (req, res) => {
+    const b = z
+      .object({
+        filename: z.string().trim().min(1).max(260),
+        content: z.string().max(8 * 1024 * 1024),
+        title: z
+          .string()
+          .trim()
+          .min(1)
+          .max(200)
+          .regex(/^[^\r\n]+$/)
+          .optional(),
+        folder: relativePathSchema.optional(),
+        noteType: z.enum(["note", "concept", "learning-log"]).default("note"),
+      })
+      .parse(req.body);
+    let preparedContent = b.content;
+    if (preparedContent.includes("data:image/")) {
+      preparedContent = preparedContent.replace(
+        /!\[([^\]]*)\]\((data:image\/[^\s)]+)\)|(data:image\/[^\s<>)]+)/gi,
+        (all, _alt = "", imgUri?: string, bareUri?: string) => {
+          const uri = imgUri || bareUri || "";
+          const comma = uri.indexOf(",");
+          if (comma < 0) return all;
+          const header = uri.slice(0, comma).toLowerCase();
+          const payload = uri.slice(comma + 1);
+          if (header.startsWith("data:image/svg+xml")) {
+            try {
+              const decoded = header.includes(";base64")
+                ? Buffer.from(decodeURIComponent(payload), "base64")
+                : Buffer.from(decodeURIComponent(payload), "utf-8");
+              validateSafeSvg(decoded);
+              const saved = captures!.svgAsset(decoded);
+              return `![[${saved.assetPath}]]`;
+            } catch {
+              return all;
+            }
+          }
+          if (
+            header.includes(";base64") &&
+            /^data:image\/(png|jpeg|webp)/i.test(header)
+          ) {
+            try {
+              const decoded = Buffer.from(payload, "base64");
+              const saved = captures!.asset(decoded);
+              return `![[${saved.assetPath}]]`;
+            } catch {
+              return all;
+            }
+          }
+          return all;
+        },
+      );
+    }
+    res.status(201).json(
+      vault!.importMarkdown({
+        ...b,
+        content: preparedContent,
+      }),
+    );
+  });
   app.put("/api/note", async (req, res) => {
     const b = save.parse(req.body);
     res.json(await saveNote(b.path, b.content, b.expectedHash));
@@ -447,10 +554,76 @@ export async function startService(options: ServiceOptions) {
   });
   app.get("/api/assets", (req, res) => {
     const p = route.parse(req.query).path;
-    if (!/\.(png|jpe?g|webp)$/i.test(p)) throw new AppError("不支持此附件类型");
+    if (!/\.(png|jpe?g|webp|svg|pdf)$/i.test(p))
+      throw new AppError("不支持此附件类型");
     const bytes = fs.readFileSync(vault!.absolute(p));
+    if (/\.pdf$/i.test(p)) {
+      if (!bytes.subarray(0, 5).equals(Buffer.from("%PDF-")))
+        throw new AppError("无效的 PDF 文件");
+      res.setHeader("Content-Security-Policy", "frame-ancestors 'self'");
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      res.setHeader("Cache-Control", "no-store");
+      res.setHeader("Content-Disposition", "inline");
+      res.type("application/pdf").send(bytes);
+      return;
+    }
+    if (/\.svg$/i.test(p)) {
+      validateSafeSvg(bytes);
+      res.setHeader(
+        "Content-Security-Policy",
+        "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:",
+      );
+      res.type("image/svg+xml; charset=utf-8").send(bytes);
+      return;
+    }
     const { mime } = detectImage(bytes);
     res.type(mime).send(bytes);
+  });
+  app.get("/api/assets/local-path", (req, res) => {
+    if (
+      !options.desktop ||
+      !authorized(req.get("Authorization")?.replace(/^Bearer /, ""))
+    )
+      throw new AppError("请在桌面工作台打开本地附件", 403);
+    const p = route.parse(req.query).path;
+    if (!/\.pdf$/i.test(p)) throw new AppError("仅支持打开 PDF 附件");
+    const filePath = vault!.absolute(p);
+    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile())
+      throw new AppError("找不到本地 PDF 文件", 404);
+    res.json({ filePath });
+  });
+  app.get("/api/assets/interactive-embed", (req, res) => {
+    const input = z
+      .object({
+        path: relativePathSchema,
+        target: z.string().max(8192),
+        frame: z.string().max(64).default(""),
+      })
+      .parse(req.query);
+    try {
+      const html = readInteractiveAttachment(vault!, input.path, input.target);
+      for (const [k, v] of Object.entries(INTERACTIVE_EMBED_HEADERS))
+        res.setHeader(k, v);
+      res.send(prepareEmbeddedInteractiveHtml(html, input.frame));
+    } catch (error) {
+      const status = error instanceof AppError ? error.status : 400;
+      const message =
+        error instanceof Error ? error.message : "无法加载互动演示";
+      for (const [k, v] of Object.entries(INTERACTIVE_EMBED_HEADERS))
+        res.setHeader(k, v);
+      const safeMsg = message
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;");
+      res
+        .status(status)
+        .send(
+          prepareEmbeddedInteractiveHtml(
+            `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><style>body{margin:0;padding:12px 14px;font:13px/1.5 system-ui,sans-serif;color:#6c5740;background:#faf7f0;}</style><body>${safeMsg}</body></html>`,
+            input.frame,
+          ),
+        );
+    }
   });
   app.get("/api/assets/interactive", (req, res) => {
     if (
@@ -517,6 +690,22 @@ export async function startService(options: ServiceOptions) {
       })
       .parse(req.body);
     res.status(201).json(captures!.add(b));
+  });
+  app.post("/api/captures/document", (req, res) => {
+    const b = z
+      .object({
+        title: z.string().max(200).optional(),
+        filename: z.string().min(1).max(500),
+        data: z
+          .string()
+          .min(1)
+          .max(70 * 1024 * 1024),
+        note: z.string().max(50000).default(""),
+        requestId: z.string().uuid().optional(),
+        taskId: taskIdSchema.default("history"),
+      })
+      .parse(req.body);
+    res.status(201).json(captures!.addDocument(b));
   });
   app.get("/api/jobs", (_req, res) => res.json(processing!.list()));
   const batchInputSchema = z.object({
@@ -599,6 +788,41 @@ export async function startService(options: ServiceOptions) {
       .object({ jobId: z.string().uuid(), brief: z.literal("1").optional() })
       .parse(req.query);
     res.json(processing!.conversation(jobId, brief !== "1"));
+  });
+  app.post("/api/note-chat/context", (req, res) => {
+    const input = noteChatContextRequestSchema.parse(req.body);
+    res.json(noteChat!.previewContext(input));
+  });
+  app.get("/api/note-chat/sessions", (req, res) => {
+    const { path: notePath } = route.parse(req.query);
+    res.json({ sessions: noteChat!.listSessions(notePath) });
+  });
+  app.post("/api/note-chat/sessions", (req, res) => {
+    const body = z
+      .object({
+        notePath: relativePathSchema,
+        title: z.string().max(80).optional(),
+      })
+      .parse(req.body);
+    res
+      .status(201)
+      .json({ session: noteChat!.createSession(body.notePath, body.title) });
+  });
+  app.get("/api/note-chat/sessions/:id", (req, res) => {
+    res.json({ session: noteChat!.getSession(String(req.params.id)) });
+  });
+  app.delete("/api/note-chat/sessions/:id", (req, res) => {
+    noteChat!.deleteSession(String(req.params.id));
+    res.json({ ok: true });
+  });
+  app.post("/api/note-chat/sessions/:id/turns", (req, res) => {
+    const input = noteChatTurnInputSchema.parse(req.body);
+    res
+      .status(202)
+      .json({ session: noteChat!.sendTurn(String(req.params.id), input) });
+  });
+  app.post("/api/note-chat/sessions/:id/stop", (req, res) => {
+    res.json({ session: noteChat!.stopTurn(String(req.params.id)) });
   });
   app.post("/api/proposals/:id/continue", async (req, res) => {
     const { feedback, expectedHash, requestId, review } = z
@@ -699,6 +923,30 @@ export async function startService(options: ServiceOptions) {
       throw new AppError("请在桌面工作台保存 Codex CLI 默认配置", 409);
     const defaults = codexOptionsSchema.parse(req.body);
     atomicWrite(codexDefaultsPath, JSON.stringify(defaults));
+    res.json(defaults);
+  });
+  app.get("/api/settings/antigravity-cli", async (req, res) => {
+    if (!options.desktop) {
+      res.json({ status: "unavailable", defaults: readAntigravityDefaults() });
+      return;
+    }
+    const result = await antigravityCliStatusAndCatalog(
+      req.query.refresh === "1",
+    );
+    res.json({
+      status: result.status,
+      catalog:
+        result.status === "ready" && req.query.catalog === "1"
+          ? result.catalog
+          : undefined,
+      defaults: readAntigravityDefaults(),
+    });
+  });
+  app.put("/api/settings/antigravity-cli", (req, res) => {
+    if (!options.desktop)
+      throw new AppError("请在桌面工作台保存 Antigravity CLI 默认配置", 409);
+    const defaults = codexOptionsSchema.parse(req.body);
+    atomicWrite(antigravityDefaultsPath, JSON.stringify(defaults));
     res.json(defaults);
   });
   app.put("/api/settings/provider", async (req, res) => {
@@ -826,6 +1074,12 @@ export async function startService(options: ServiceOptions) {
     const bytes = captures!.image(item.ref);
     res.json({ mimeType: item.ref.mime, data: bytes.toString("base64") });
   });
+  app.get("/api/mcp/batches/:id/sources/:sourceId/figures", (req, res) => {
+    const j = shared(String(req.params.id)),
+      item = j.snapshot.sources.find((s) => s.id === req.params.sourceId);
+    if (!item) throw new AppError("材料不在共享批次中", 403);
+    res.json({ figures: captures!.sourceFigures(item.id) });
+  });
   app.post("/api/mcp/batches/:id/proposals", (req, res) => {
     const j = shared(String(req.params.id));
     const b = z
@@ -907,10 +1161,12 @@ export async function startService(options: ServiceOptions) {
     db,
     captures,
     processing,
+    noteChat,
     paperdesk,
     vaultId,
     async close() {
       if (timer) clearInterval(timer);
+      await noteChat?.close();
       for (const controller of processing?.running.values() || [])
         controller.abort();
       while (processing?.running.size)

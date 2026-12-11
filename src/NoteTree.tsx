@@ -463,7 +463,7 @@ export function NoteTree({
               data-note-edit
               onClick={() => choose("optimize")}
             >
-              <Sparkles size={15} /> 交给 Codex 优化
+              <Sparkles size={15} /> AI 优化笔记
             </button>
           )}
           <hr data-note-edit />

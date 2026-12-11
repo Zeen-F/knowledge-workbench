@@ -86,3 +86,34 @@ export function readInteractiveAttachment(
     throw e;
   }
 }
+
+export const INTERACTIVE_EMBED_HEADERS = {
+  "Content-Type": "text/html; charset=utf-8",
+  "Content-Security-Policy":
+    "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; " +
+    "style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
+  "Cache-Control": "no-store",
+  "Referrer-Policy": "no-referrer",
+  "X-Content-Type-Options": "nosniff",
+  "X-DNS-Prefetch-Control": "off",
+} as const;
+
+export function prepareEmbeddedInteractiveHtml(
+  html: string,
+  frameId: string,
+): string {
+  // Strip external <link> hints (e.g. preconnect/prefetch/stylesheet) so an
+  // inline offline iframe never triggers speculative network probes.
+  const stripped = html.replace(/<link\b[^>]*>/gi, "");
+  const safeId = JSON.stringify(frameId.slice(0, 64));
+  const resizeScript =
+    `<script>(function(){var id=${safeId};` +
+    `function report(){try{var h=Math.max(document.documentElement?document.documentElement.scrollHeight:0,document.body?document.body.scrollHeight:0);` +
+    `if(h>0&&window.parent)window.parent.postMessage({type:"kwb-interactive-height",frameId:id,height:h},"*");}catch(e){}}` +
+    `window.addEventListener("load",report);window.addEventListener("resize",report);` +
+    `if(typeof ResizeObserver==="function"){try{var ro=new ResizeObserver(report);if(document.documentElement)ro.observe(document.documentElement);if(document.body)ro.observe(document.body);}catch(e){}}` +
+    `setTimeout(report,80);setTimeout(report,320);})();</script>`;
+  if (/<\/html\s*>/i.test(stripped))
+    return stripped.replace(/<\/html\s*>/i, resizeScript + "</html>");
+  return stripped + resizeScript;
+}

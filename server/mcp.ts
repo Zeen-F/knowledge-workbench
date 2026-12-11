@@ -27,7 +27,7 @@ async function api(route: string, body?: unknown) {
     );
   } catch {
     throw new Error(
-      "请先启动知识工作台，打开知识库，并在收集箱创建 Codex 共享批次。",
+      "请先启动萃思，打开知识库，并在收集箱创建 Codex 共享批次。",
     );
   }
   const url = new URL(runtime.baseUrl);
@@ -107,9 +107,9 @@ const snapshot = (id: string): Promise<BatchSnapshot> =>
 server.registerTool(
   "workbench_open",
   {
-    title: "打开知识工作台",
+    title: "打开萃思",
     description:
-      "打开 Codex 原生知识工作台面板，编辑笔记、收集材料与审核草稿。返回本机备用 URL；宿主不支持原生面板时才用 open_in_codex 打开。若未运行则唤起已配置的桌面运行时。打开不向模型共享笔记。",
+      "打开 Codex 原生萃思面板，编辑笔记、收集材料与审核草稿。返回本机备用 URL；宿主不支持原生面板时才用 open_in_codex 打开。若未运行则唤起已配置的桌面运行时。打开不向模型共享笔记。",
     inputSchema: {},
     _meta: {
       ui: { resourceUri: PANEL_RESOURCE },
@@ -132,9 +132,7 @@ server.registerTool(
           fs.readFileSync(path.join(profileDir, "launch.json"), "utf8"),
         );
       } catch {
-        throw new Error(
-          "请先打开知识工作台，在设置中点击“准备本地插件”，然后重试。",
-        );
+        throw new Error("请先打开萃思，在设置中点击“准备本地插件”，然后重试。");
       }
       if (
         !path.isAbsolute(launch.executable) ||
@@ -175,7 +173,7 @@ server.registerTool(
     );
     return output({
       url: runtime.baseUrl,
-      title: "知识工作台",
+      title: "萃思",
       openInCodex: {
         target: { type: "browser", url: runtime.baseUrl },
         placement: "right",
@@ -186,7 +184,7 @@ server.registerTool(
 server.registerTool(
   "workbench_status",
   {
-    description: "检查知识工作台连接及当前库名称。不读取个人笔记。",
+    description: "检查萃思连接及当前库名称。不读取个人笔记。",
     inputSchema: {},
     annotations: readOnly,
   },
@@ -290,10 +288,22 @@ server.registerTool(
   }),
 );
 server.registerTool(
+  "workbench_read_source_figures",
+  {
+    description:
+      "读取共享批次中已导入 Markdown 文档自动剥离出的内嵌图清单（含图号、原行号、Assets 路径及静态 SVG 标签），便于在草稿中直接以 ![[KnowledgeWorkbench/Assets/...]] 引用电路图。",
+    inputSchema: { batchId, sourceId: z.string().uuid() },
+    annotations: readOnly,
+  },
+  guarded(async ({ batchId, sourceId }) =>
+    output(await api(`/mcp/batches/${batchId}/sources/${sourceId}/figures`)),
+  ),
+);
+server.registerTool(
   "workbench_submit_draft",
   {
     description:
-      "把带来源和未解决问题的整理结果交回软件待审。只创建待审 Markdown，不写正式笔记。修改目标必须是本批参考笔记且带原始 baseHash。requestId 重试时保持相同。",
+      "把带来源、未解决问题以及可选同目录互动演示（interactiveAttachments）和静态电路图（svgAssets）的整理结果交回软件待审。只创建待审草稿，不写正式笔记。修改目标必须是本批参考笔记且带原始 baseHash。requestId 重试时保持相同。",
     inputSchema: {
       batchId,
       requestId: z.string().min(1).max(200),

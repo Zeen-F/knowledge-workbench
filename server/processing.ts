@@ -15,6 +15,7 @@ import {
   type CodexRevisionComment,
   type DraftProposal,
   type Job,
+  type LocalAiEngine,
   type NoteOptimizationInput,
   type Proposal,
   type Provider,
@@ -82,7 +83,32 @@ export class Processing {
     public getProvider: () => Promise<Provider>,
     public callLocalCodex?: typeof callCodexCli,
     private readonly readCodexDefaults?: () => CodexOptions | undefined,
+    public callLocalAntigravity?: typeof callCodexCli,
+    private readonly readAntigravityDefaults?: () => CodexOptions | undefined,
   ) {}
+  private isLocalCli(executor: BatchExecutor): executor is LocalAiEngine {
+    return executor === "codex-cli" || executor === "antigravity-cli";
+  }
+  private localRunner(executor: LocalAiEngine) {
+    const runner =
+      executor === "antigravity-cli"
+        ? this.callLocalAntigravity
+        : this.callLocalCodex;
+    if (!runner) {
+      throw new AppError(
+        executor === "antigravity-cli"
+          ? "请打开桌面版萃思使用本机 Antigravity CLI"
+          : "请打开桌面版萃思使用本机 Codex CLI",
+        409,
+      );
+    }
+    return runner;
+  }
+  private localDefaults(executor: LocalAiEngine) {
+    return executor === "antigravity-cli"
+      ? this.readAntigravityDefaults?.()
+      : this.readCodexDefaults?.();
+  }
   preview(
     sourceIds: string[],
     referencePaths: string[],
@@ -92,10 +118,9 @@ export class Processing {
     taskId = "history",
     codexOptions?: CodexOptions,
   ): BatchPreview {
-    if (executor === "codex-cli") {
-      if (!this.callLocalCodex)
-        throw new AppError("请打开桌面知识工作台使用本机 Codex CLI", 409);
-      codexOptions ??= this.readCodexDefaults?.();
+    if (this.isLocalCli(executor)) {
+      this.localRunner(executor);
+      codexOptions ??= this.localDefaults(executor);
     }
     if (!sourceIds.length || sourceIds.length > 100)
       throw new AppError("每批请选择 1 至 100 项材料");
@@ -107,10 +132,11 @@ export class Processing {
         throw new AppError("材料已从收集箱删除，请先恢复后再整理", 409);
       return this.captures.snapshot(id);
     });
-    // Preview and final confirmation must refer to the actual immutable image.
+    // Preview and final confirmation must refer to the actual immutable asset.
     for (const source of sources)
       if (source.ref.assetPath) this.captures.image(source.ref);
-    if (sources.reduce((sum, s) => sum + s.text.length, 0) > 500000)
+    const maxBatchText = executor === "api" ? 500000 : 1500000;
+    if (sources.reduce((sum, s) => sum + s.text.length, 0) > maxBatchText)
       throw new AppError("材料文字过多，请分成较小的批次");
     const references = [...new Set(referencePaths)].map((p) => {
       const n = this.vault.read(p);
@@ -127,7 +153,7 @@ export class Processing {
     const data = {
       ...(taskId !== "history" ? { taskId } : {}),
       executor,
-      ...(executor === "codex-cli" && codexOptions ? { codexOptions } : {}),
+      ...(this.isLocalCli(executor) && codexOptions ? { codexOptions } : {}),
       instruction,
       sources,
       references,
@@ -162,8 +188,8 @@ export class Processing {
     );
   }
   previewNoteOptimization(input: NoteOptimizationInput): BatchPreview {
-    if (!this.callLocalCodex)
-      throw new AppError("请打开桌面知识工作台使用本机 Codex CLI", 409);
+    const executor: LocalAiEngine = input.executor ?? "codex-cli";
+    this.localRunner(executor);
     const read = (relative: string) => {
       if (
         (input.scope === "workbench" &&
@@ -208,12 +234,12 @@ export class Processing {
       ) > 150000
     )
       throw new AppError("所选参考笔记总长度超过 15 万字，请减少参考笔记");
-    const codexOptions = input.codexOptions ?? this.readCodexDefaults?.();
+    const codexOptions = input.codexOptions ?? this.localDefaults(executor);
     const researchProfile = input.researchProfile
       ? snapshotResearchProfile(input.researchProfile)
       : undefined;
     const data = {
-      executor: "codex-cli" as const,
+      executor,
       ...(codexOptions ? { codexOptions } : {}),
       ...(researchProfile ? { researchProfile } : {}),
       instruction: input.instruction,
@@ -261,14 +287,19 @@ export class Processing {
     requestId: string,
     review?: CodexReviewInput,
   ) {
-    if (!this.callLocalCodex)
-      throw new AppError("请打开桌面知识工作台继续本机 Codex 对话。", 409);
+    const proposal = this.getProposal(proposalId);
+    const job = this.get(proposal.jobId);
+    const targetExecutor: LocalAiEngine =
+      review?.executor ??
+      (job.executor === "antigravity-cli" ? "antigravity-cli" : "codex-cli");
+    this.localRunner(targetExecutor);
     if (
       this.vault.db.prepare("SELECT id FROM jobs WHERE id=?").get(requestId)
     ) {
       const prior = this.get(requestId);
       const followUp = prior.snapshot.codexFollowUp;
       if (
+        prior.executor !== targetExecutor ||
         followUp?.proposalId !== proposalId ||
         followUp.draftHash !== expectedHash ||
         prior.snapshot.instruction !== feedback ||
@@ -286,10 +317,6 @@ export class Processing {
       return prior;
     }
     this.assertIdle(proposalId);
-    const proposal = this.getProposal(proposalId);
-    const job = this.get(proposal.jobId);
-    if (job.executor !== "codex-cli")
-      throw new AppError("此草稿由其他方式生成，请在原对话中继续。", 409);
     this.assertCurrentDraft(proposal);
     if (
       proposal.status !== "pending" ||
@@ -321,7 +348,7 @@ export class Processing {
         )
         .get(rootJobId, rootJobId)
     )
-      throw new AppError("同一条 Codex 对话正在处理，请等当前一轮结束。", 409);
+      throw new AppError("同一条审稿对话正在处理，请等当前一轮结束。", 409);
     const {
       schema,
       id,
@@ -329,8 +356,16 @@ export class Processing {
       inputHash,
       instruction,
       codexFollowUp,
+      executor: _priorExecutor,
+      codexOptions: _priorCodexOptions,
       ...inputs
     } = job.snapshot;
+    const codexOptions =
+      review?.codexOptions ??
+      (job.executor === targetExecutor
+        ? job.snapshot.codexOptions
+        : undefined) ??
+      this.localDefaults(targetExecutor);
     const {
       title,
       action,
@@ -341,10 +376,13 @@ export class Processing {
       sourceIds,
       unresolved,
       childNotes,
+      interactiveAttachments,
+      svgAssets,
     } = proposal;
     const data = {
       ...inputs,
-      ...(review?.codexOptions ? { codexOptions: review.codexOptions } : {}),
+      executor: targetExecutor,
+      ...(codexOptions ? { codexOptions } : {}),
       instruction: feedback,
       codexFollowUp: {
         rootJobId,
@@ -364,6 +402,8 @@ export class Processing {
           sourceIds,
           unresolved,
           childNotes,
+          ...(interactiveAttachments ? { interactiveAttachments } : {}),
+          ...(svgAssets ? { svgAssets } : {}),
         },
       },
     };
@@ -426,10 +466,9 @@ export class Processing {
       .get(id) as any;
     if (!r) throw new AppError("任务不存在", 404);
     const snapshot: BatchSnapshot = JSON.parse(r.snapshot);
-    const codexThreadId =
-      r.executor === "codex-cli"
-        ? this.codexThread(snapshot.codexFollowUp?.rootJobId || id)
-        : undefined;
+    const codexThreadId = this.isLocalCli(r.executor)
+      ? this.codexThread(snapshot.codexFollowUp?.rootJobId || id, r.executor)
+      : undefined;
     if (
       snapshot.researchProfile !== undefined &&
       !researchSnapshotSchema.safeParse(snapshot.researchProfile).success
@@ -466,11 +505,23 @@ export class Processing {
         .all() as any[]
     ).map((r) => this.get(r.id));
   }
-  private codexThread(rootJobId: string) {
+  private codexThread(
+    rootJobId: string,
+    executor: LocalAiEngine = "codex-cli",
+  ) {
+    if (executor === "codex-cli") {
+      return (
+        this.vault.db
+          .prepare("SELECT thread_id FROM codex_threads WHERE root_job_id=?")
+          .get(rootJobId) as { thread_id: string } | undefined
+      )?.thread_id;
+    }
     return (
       this.vault.db
-        .prepare("SELECT thread_id FROM codex_threads WHERE root_job_id=?")
-        .get(rootJobId) as { thread_id: string } | undefined
+        .prepare(
+          "SELECT thread_id FROM ai_threads WHERE root_job_id=? AND executor=?",
+        )
+        .get(rootJobId, executor) as { thread_id: string } | undefined
     )?.thread_id;
   }
   private reviewProgress(jobId: string): ReviewTurnProgress | undefined {
@@ -488,8 +539,6 @@ export class Processing {
   }
   conversation(jobId: string, includeDrafts = true): CodexConversation {
     const requested = this.get(jobId);
-    if (requested.executor !== "codex-cli")
-      throw new AppError("这里只显示本机 Codex CLI 的对话", 404);
     const rootJobId = codexRootJob(requested);
     const root = this.get(rootJobId);
     const jobs = this.vault.db
@@ -516,6 +565,7 @@ export class Processing {
           instruction: job.snapshot.instruction,
           state: job.state,
           error: job.error,
+          executor: job.executor,
           followUp: Boolean(followUp),
           mode: followUp?.mode,
           quote: followUp?.quote,
@@ -554,8 +604,7 @@ export class Processing {
     const job = this.get(id);
     if (job.executor === "codex")
       throw new AppError("此任务已交给 Codex，请在对话中继续");
-    if (job.executor === "codex-cli" && !this.callLocalCodex)
-      throw new AppError("请打开桌面知识工作台使用本机 Codex CLI", 409);
+    if (this.isLocalCli(job.executor)) this.localRunner(job.executor);
     if (this.running.has(id)) return this.get(id);
     if (["completed", "review"].includes(job.state)) return job;
     const followUp = job.snapshot.codexFollowUp;
@@ -575,12 +624,12 @@ export class Processing {
         );
     }
     if (
-      job.executor === "codex-cli" &&
+      this.isLocalCli(job.executor) &&
       [...this.running.keys()].some(
         (active) => codexRootJob(this.get(active)) === codexRootJob(job),
       )
     )
-      throw new AppError("同一条 Codex 对话正在处理，请等当前一轮结束。", 409);
+      throw new AppError("同一条审稿对话正在处理，请等当前一轮结束。", 409);
     const controller = new AbortController();
     this.running.set(id, controller);
     this.vault.db
@@ -593,13 +642,15 @@ export class Processing {
     try {
       let provider: Provider | undefined;
       const rootJobId = codexRootJob(job);
-      let threadId =
-        job.executor === "codex-cli" ? this.codexThread(rootJobId) : undefined;
+      let threadId = this.isLocalCli(job.executor)
+        ? this.codexThread(rootJobId, job.executor)
+        : undefined;
       const followUp = job.snapshot.codexFollowUp;
       const generate = async (prompt: string, images: ModelImages = []) => {
         controller.signal.throwIfAborted();
-        if (job.executor === "codex-cli")
-          return this.callLocalCodex!(
+        if (this.isLocalCli(job.executor)) {
+          const executor = job.executor;
+          return this.localRunner(executor)(
             prompt,
             images,
             controller.signal,
@@ -627,23 +678,32 @@ export class Processing {
               onThread: (id) => {
                 if (threadId && threadId !== id)
                   throw new AppError(
-                    "Codex 返回了另一条会话，已保留任务供核对。",
+                    "AI 返回了另一条会话，已保留任务供核对。",
                     409,
                   );
-                this.vault.db
-                  .prepare(
-                    "INSERT OR IGNORE INTO codex_threads(root_job_id,thread_id) VALUES(?,?)",
-                  )
-                  .run(rootJobId, id);
-                if (this.codexThread(rootJobId) !== id)
+                if (executor === "codex-cli") {
+                  this.vault.db
+                    .prepare(
+                      "INSERT OR IGNORE INTO codex_threads(root_job_id,thread_id) VALUES(?,?)",
+                    )
+                    .run(rootJobId, id);
+                } else {
+                  this.vault.db
+                    .prepare(
+                      "INSERT OR IGNORE INTO ai_threads(root_job_id,executor,thread_id) VALUES(?,?,?)",
+                    )
+                    .run(rootJobId, executor, id);
+                }
+                if (this.codexThread(rootJobId, executor) !== id)
                   throw new AppError(
-                    "Codex 会话记录已变化，请重新打开任务。",
+                    "AI 会话记录已变化，请重新打开任务。",
                     409,
                   );
                 threadId = id;
               },
             },
           );
+        }
         provider ||= await this.getProvider();
         return callProvider(
           provider,
@@ -662,14 +722,16 @@ export class Processing {
             "UPDATE job_items SET state='running',error=NULL WHERE job_id=? AND source_id=?",
           )
           .run(job.id, item.id);
-        const images = item.ref.assetPath
-          ? [
-              {
-                data: this.captures.image(item.ref).toString("base64"),
-                mime: item.ref.mime!,
-              },
-            ]
-          : [];
+        const images =
+          item.ref.assetPath &&
+          (!item.ref.mime || item.ref.mime.startsWith("image/"))
+            ? [
+                {
+                  data: this.captures.image(item.ref).toString("base64"),
+                  mime: item.ref.mime!,
+                },
+              ]
+            : [];
         const output = await generate(
           `逐项整理这份材料，分为【原文可见内容】【公式与符号】【用户想法】【AI 推断】【待核对】。保留实际页码，模糊内容标记，不补造。材料 ID：${item.id}\n来源：${JSON.stringify(item.ref)}\n记录：${item.text}`,
           images,
@@ -747,7 +809,17 @@ export class Processing {
                   "这是从已保存草稿开始的新会话。以下是原先确认的交接范围。",
                   "原任务要求：" + original.instruction,
                   "原笔记：" + JSON.stringify(original.noteRevision || null),
-                  "已确认材料：" + JSON.stringify(original.sources),
+                  "已确认材料：" +
+                    JSON.stringify(
+                      original.sources.map((s) => ({
+                        ...s,
+                        text:
+                          s.text.length > 12000
+                            ? s.text.slice(0, 12000) +
+                              "\n…（原始材料过长，已截取前 12000 字）"
+                            : s.text,
+                      })),
+                    ),
                   "已确认参考笔记：" + JSON.stringify(original.references),
                   "随附图片编号：" + JSON.stringify(imageOrder),
                 ]
@@ -1016,6 +1088,20 @@ export class Processing {
       if (readUtf8(submissionFile) !== JSON.stringify(submission))
         throw new AppError("请求标识已用于不同草稿", 409);
     } else atomicWrite(submissionFile, JSON.stringify(submission));
+    if (proposal.svgAssets?.length) {
+      for (const asset of proposal.svgAssets) {
+        this.captures.svgAsset(Buffer.from(asset.svg, "utf-8"), asset.filename);
+      }
+    }
+    if (proposal.interactiveAttachments?.length) {
+      for (const attachment of proposal.interactiveAttachments) {
+        const companionPath = `${this.vault.managed}/Drafts/${attachment.filename}`;
+        atomicWrite(
+          this.vault.absolute(companionPath),
+          Buffer.from(attachment.html, "utf-8"),
+        );
+      }
+    }
     const content = formatMarkdown(
       {
         title: proposal.title,
@@ -1029,6 +1115,18 @@ export class Processing {
           inputHash,
           ...proposal,
           markdown: undefined,
+          interactiveAttachments: undefined,
+          svgAssets: undefined,
+          ...(proposal.interactiveAttachments?.length
+            ? {
+                interactiveFiles: proposal.interactiveAttachments.map(
+                  (a) => a.filename,
+                ),
+              }
+            : {}),
+          ...(proposal.svgAssets?.length
+            ? { svgFiles: proposal.svgAssets.map((a) => a.filename) }
+            : {}),
         },
         kb_source_paths: proposal.sourceIds.map(
           (id) => job.snapshot.sources.find((s) => s.id === id)!.path,
@@ -1447,7 +1545,10 @@ export class Processing {
               path,
               version,
               ref,
-              text,
+              text:
+                text.length > 4000
+                  ? text.slice(0, 4000) + "\n...[完整正文保留于来源笔记]"
+                  : text,
             }),
           ),
         },
@@ -1501,7 +1602,10 @@ export class Processing {
               path,
               version,
               ref,
-              text,
+              text:
+                text.length > 4000
+                  ? text.slice(0, 4000) + "\n...[完整正文保留于来源笔记]"
+                  : text,
             })),
           ],
           kb_proposal_id: p.id,
@@ -1536,6 +1640,19 @@ export class Processing {
         if (fs.existsSync(file)) continue;
         atomicWrite(file, child.content, true);
         created.push(child);
+      }
+      if (p.interactiveAttachments?.length) {
+        const targetDir = path.posix.dirname(target);
+        for (const attachment of p.interactiveAttachments) {
+          const destRel =
+            targetDir && targetDir !== "."
+              ? `${targetDir}/${attachment.filename}`
+              : attachment.filename;
+          atomicWrite(
+            this.vault.absolute(destRel),
+            Buffer.from(attachment.html, "utf-8"),
+          );
+        }
       }
       if (fs.existsSync(this.vault.absolute(target))) {
         const current = this.vault.read(target),
