@@ -75,6 +75,38 @@ function agyExecutable() {
   });
 }
 
+function isWindowsBatchFile(executable: string) {
+  return process.platform === "win32" && /\.(?:cmd|bat)$/i.test(executable);
+}
+
+function windowsSystemCommand(name: string) {
+  return path.join(process.env.SystemRoot || "C:\\Windows", "System32", name);
+}
+
+function agyInvocation(executable: string, args: string[]) {
+  if (!isWindowsBatchFile(executable)) {
+    return { command: executable, args, windowsVerbatimArguments: false };
+  }
+  // Keep note text and unvalidated arguments out of the batch interpreter.
+  if (
+    /["%!^&|<>\r\n\0]/.test(executable) ||
+    args.some((arg) => !/^[a-z0-9 ._/=:-]+$/i.test(arg))
+  ) {
+    throw new Error(
+      "Antigravity 批处理入口不支持该路径或参数，请使用 agy.exe。",
+    );
+  }
+  const quoted = [
+    '"' + executable + '"',
+    ...args.map((arg) => '"' + arg + '"'),
+  ].join(" ");
+  return {
+    command: windowsSystemCommand("cmd.exe"),
+    args: ["/d", "/s", "/v:off", "/c", '"' + quoted + '"'],
+    windowsVerbatimArguments: true,
+  };
+}
+
 function stripTerminalNoise(raw: string) {
   return raw
     .replace(ANSI_RE, "")
@@ -132,10 +164,18 @@ export async function antigravityCliStatusAndCatalog(
     status: CodexCliStatus;
     catalog?: CodexCatalog;
   }>((resolve) => {
+    let launch;
+    try {
+      launch = agyInvocation(executable, ["models"]);
+    } catch {
+      resolve({ status: "unavailable" });
+      return;
+    }
     execFile(
-      executable,
-      ["models"],
+      launch.command,
+      launch.args,
       {
+        windowsVerbatimArguments: launch.windowsVerbatimArguments,
         cwd: os.tmpdir(),
         timeout: 12000,
         env: agyEnvironment(),
@@ -232,6 +272,7 @@ async function runAntigravityTurn({
   signal?.throwIfAborted();
   fs.mkdirSync(workspace, { recursive: true, mode: 0o700 });
 
+  const batchFile = isWindowsBatchFile(executable);
   const turnTag = randomUUID().slice(0, 8);
   const inlineLimit = process.platform === "win32" ? 6000 : 100_000;
   let tempDir: string | undefined;
@@ -239,7 +280,7 @@ async function runAntigravityTurn({
   let imagePaths: string[] = [];
 
   try {
-    if (images.length > 0 || fullPrompt.length > inlineLimit) {
+    if (batchFile || images.length > 0 || fullPrompt.length > inlineLimit) {
       tempDir = path.join(workspace, `.kwb-agy-${turnTag}`);
       fs.mkdirSync(tempDir, { recursive: true, mode: 0o700 });
       imagePaths = images.map(({ data, mime }, index) => {
@@ -260,7 +301,7 @@ async function runAntigravityTurn({
       });
     }
 
-    const effectivePrompt = promptFile
+    let effectivePrompt = promptFile
       ? [
           `请先使用 view_file 工具只读读取任务文件：${promptFile}`,
           ...(imagePaths.length
@@ -273,6 +314,22 @@ async function runAntigravityTurn({
           "严格遵守任务文件中的所有格式与只读边界要求，不要修改任何本地文件或执行写操作，直接输出最终要求的回复内容。",
         ].join("\n\n")
       : fullPrompt;
+
+    if (batchFile) {
+      const taskDirectory = path.basename(tempDir!);
+      effectivePrompt =
+        "Read the task file " +
+        taskDirectory +
+        "/prompt.txt using view_file and follow the instructions in read-only mode.";
+      if (imagePaths.length) {
+        effectivePrompt +=
+          " Read the image files in order " +
+          imagePaths
+            .map((file) => taskDirectory + "/" + path.basename(file))
+            .join(" ") +
+          ".";
+      }
+    }
 
     const args = [
       "--output-format",
@@ -289,6 +346,7 @@ async function runAntigravityTurn({
     }
     if (threadId) args.push("--conversation", threadId);
     args.push(`--print=${effectivePrompt}`);
+    const launch = agyInvocation(executable, args);
 
     return await new Promise<string>((resolve, reject) => {
       let settled = false;
@@ -302,7 +360,8 @@ async function runAntigravityTurn({
         conversation_id?: string;
       } | null = null;
 
-      const child = spawn(executable, args, {
+      const child = spawn(launch.command, launch.args, {
+        windowsVerbatimArguments: launch.windowsVerbatimArguments,
         cwd: workspace,
         env: agyEnvironment(),
         stdio: ["ignore", "pipe", "pipe"],
@@ -326,13 +385,27 @@ async function runAntigravityTurn({
         cleanupTimers();
         resolve(text);
       };
-      const onAbort = () => {
+      const terminateChild = () => {
+        if (batchFile && child.pid && child.exitCode === null) {
+          execFile(
+            windowsSystemCommand("taskkill.exe"),
+            ["/PID", String(child.pid), "/T", "/F"],
+            { windowsHide: true },
+            (error) => {
+              if (error && child.exitCode === null) child.kill("SIGTERM");
+            },
+          );
+          return;
+        }
         if (child.exitCode === null && !child.killed) {
           child.kill("SIGTERM");
           killTimer = setTimeout(() => {
             if (child.exitCode === null) child.kill("SIGKILL");
           }, 2000);
         }
+      };
+      const onAbort = () => {
+        terminateChild();
         finishError(makeAbortError());
       };
       if (signal?.aborted) {
@@ -361,7 +434,7 @@ async function runAntigravityTurn({
               onThread(convId);
             } catch (err) {
               eventError = err;
-              child.kill("SIGTERM");
+              terminateChild();
               return;
             }
           }
@@ -392,7 +465,7 @@ async function runAntigravityTurn({
               onThread(finalResult.conversation_id);
             } catch (err) {
               eventError = err;
-              child.kill("SIGTERM");
+              terminateChild();
             }
           }
         }
