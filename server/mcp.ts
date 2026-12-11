@@ -1,3 +1,4 @@
+import pluginManifest from "../plugins/knowledge-workbench/.codex-plugin/plugin.json" with { type: "json" };
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -16,7 +17,7 @@ const profileDir =
   process.env.KWB_PROFILE || path.join(os.homedir(), ".knowledge-workbench");
 const server = new McpServer({
   name: "knowledge-workbench-mcp-server",
-  version: "0.1.0-alpha.8",
+  version: pluginManifest.version,
 });
 registerPanel(server, profileDir, path.join(__dirname, "../ui/workbench.html"));
 async function api(route: string, body?: unknown) {

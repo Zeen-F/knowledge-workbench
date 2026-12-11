@@ -1,3 +1,4 @@
+import pluginManifest from "../plugins/knowledge-workbench/.codex-plugin/plugin.json" with { type: "json" };
 import { App as McpApp } from "@modelcontextprotocol/ext-apps";
 import React from "react";
 import { createRoot } from "react-dom/client";
@@ -10,7 +11,7 @@ import "./themes.css";
 import "./panel.css";
 
 const bridge = new McpApp(
-  { name: "knowledge-workbench", version: "0.1.0-alpha.7" },
+  { name: "knowledge-workbench", version: pluginManifest.version },
   { availableDisplayModes: ["inline", "fullscreen"] },
   { autoResize: false },
 );
