@@ -404,15 +404,7 @@ async function runAntigravityTurn({
           }, 2000);
         }
       };
-      const onAbort = () => {
-        terminateChild();
-        finishError(makeAbortError());
-      };
-      if (signal?.aborted) {
-        onAbort();
-        return;
-      }
-      signal?.addEventListener("abort", onAbort, { once: true });
+      const onAbort = () => terminateChild();
 
       child.stderr.on("data", (chunk) => {
         if (stderrText.length < 16384) stderrText += String(chunk);
@@ -535,6 +527,10 @@ async function runAntigravityTurn({
         }
         finishSuccess(answer);
       });
+
+      // Keep the sandbox alive until the child and its pipes have closed.
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (signal?.aborted) onAbort();
     });
   } finally {
     if (tempDir) fs.rmSync(tempDir, { recursive: true, force: true });
