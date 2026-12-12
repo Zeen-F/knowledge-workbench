@@ -246,7 +246,10 @@ export async function startService(options: ServiceOptions) {
   function scanBackground() {
     if (!vault || !captures || !processing) return;
     try {
-      const scan = vault.scan({ incremental: true, includeNotes: false });
+      const scan = vault.scan({
+        background: true,
+        auditLimit: revisions ? undefined : 128,
+      });
       if (scan.changedDrafts.length)
         processing.rebuildProposals(scan.changedDrafts);
     } catch {

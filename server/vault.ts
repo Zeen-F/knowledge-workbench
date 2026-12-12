@@ -831,7 +831,7 @@ export class Vault {
     options: {
       incremental?: boolean;
       auditLimit?: number;
-      includeNotes?: boolean;
+      background?: boolean;
     } = {},
   ) {
     this.warnings = [];
@@ -906,9 +906,14 @@ export class Vault {
       this.knownFolders = folders;
       this.folderRevision++;
     }
+    // Always stat every candidate. Spread the extra hash checks for unchanged
+    // files over twelve 5s ticks, keeping the original ceiling for large vaults.
+    const budget = options.background
+      ? Math.min(128, Math.ceil(candidates.length / 12))
+      : 128;
     const auditLimit = Math.max(
       1,
-      Math.min(1024, Math.floor(options.auditLimit || 128)),
+      Math.min(1024, Math.floor(options.auditLimit ?? budget)),
     );
     const auditStart = this.scanAuditOffset % Math.max(1, candidates.length);
     const audited = new Set<string>();
@@ -921,7 +926,7 @@ export class Vault {
         const before = this.fileSignature(file),
           old = oldNotes.get(relative);
         if (
-          options.incremental &&
+          (options.background || options.incremental) &&
           !this.rebuildRelations &&
           old &&
           !old.missing &&
@@ -982,7 +987,7 @@ export class Vault {
       this.rebuildRelations = false;
     }
     return {
-      notes: options.includeNotes === false ? [] : this.list(),
+      notes: options.background ? [] : this.list(),
       warnings: this.warnings,
       changedDrafts,
     };

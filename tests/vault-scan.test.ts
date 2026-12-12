@@ -46,6 +46,34 @@ test("background scan bounds unchanged content reads and sees additions, edits a
   );
   assert.equal(vault.list().find((n) => n.path === "0198.md")?.missing, true);
 });
+test("idle audits cover all stable notes in twelve ticks and stat changes do not wait for the rotation", (t) => {
+  const { vault, vaultDir } = fixture(t, 120);
+  const read = t.mock.method(fs, "readFileSync");
+  const covered = new Set<string>();
+  for (let cycle = 0; cycle < 12; cycle++) {
+    const start = read.mock.callCount();
+    vault.scan({ background: true });
+    const notes = read.mock.calls
+      .slice(start)
+      .map(({ arguments: [file] }) => String(file))
+      .filter((file) => file.endsWith(".md"));
+    assert.equal(notes.length, 10);
+    for (const file of notes) covered.add(file);
+  }
+  assert.equal(covered.size, 120);
+  fs.writeFileSync(path.join(vaultDir, "0119.md"), "# Instant external update");
+  vault.scan({ background: true });
+  assert.equal(vault.search("Instant external").length, 1);
+  const start = read.mock.callCount();
+  vault.scan();
+  assert.equal(
+    read.mock.calls
+      .slice(start)
+      .filter(({ arguments: [file] }) => String(file).endsWith(".md")).length,
+    120,
+  );
+});
+
 test("rotating content audits discover unchanged-stat writes while saves still hash disk immediately", (t) => {
   const { vault, vaultDir } = fixture(t);
   const relative = "0199.md",
