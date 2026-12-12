@@ -84,10 +84,15 @@ import {
   openExternal,
   openResolvedExternal,
   shortDate,
+  sessionGeneration,
   nativeAction,
 } from "./client";
 import { Editor, type ChildNoteAnchor, type EditorHandle } from "./Editor";
 import { SourceReview } from "./SourceReview";
+import {
+  readWorkspace,
+  type WorkspaceStatus,
+} from "../shared/workspace-refresh";
 import { CollectionInbox } from "./CollectionInbox";
 import { Diff, Modal, Review, Settings } from "./Panels";
 import { assetUrl, resolvePath } from "./markdown";
@@ -124,6 +129,16 @@ function editorLink(href: string): { target: string; style: LinkStyle } {
 }
 
 export default function App() {
+  const [session, setSession] = useState(0);
+  return (
+    <Workspace
+      key={session}
+      onVaultChanged={() => setSession((value) => value + 1)}
+    />
+  );
+}
+
+function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
   const sidebar = useSidebarLayout();
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [splitPath, setSplitPath] = useState("");
@@ -249,6 +264,15 @@ export default function App() {
     toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const openGeneration = useRef(0),
     refreshGeneration = useRef(0);
+  const applied = useRef<WorkspaceStatus | null>(null);
+  const appliedSession = useRef(0);
+  const loadingLists = useRef(0);
+  const pendingTabReads = useRef(new Map<string, NoteSummary>());
+  const [inboxChanges, setInboxChanges] = useState({
+    tasks: 0,
+    issues: 0,
+    captures: 0,
+  });
   const [referenceJump, setReferenceJump] = useState<{
     path: string;
     offset: number;
@@ -318,46 +342,108 @@ export default function App() {
       notify("浏览器草稿空间不可用，请立即保存并保留当前窗口。", true);
     }
   };
-  async function refresh() {
+  function refresh() {
+    return refreshLists(false);
+  }
+  async function refreshLists(force: boolean): Promise<void> {
     const generation = ++refreshGeneration.current;
-    const next = await api("GET", "/status");
-    if (generation !== refreshGeneration.current) return;
-    setStatus(next);
-    statusRef.current = next;
-    document.documentElement.dataset.theme = normalizeTheme(next.theme);
-    if (!next.vault) return;
-    const [n, c, j, p, f] = await Promise.all([
-      api<NoteSummary[]>("GET", "/notes"),
-      api<Capture[]>("GET", "/captures"),
-      api<Job[]>("GET", "/jobs"),
-      api<Proposal[]>("GET", "/proposals"),
-      api<NoteFolders>("GET", "/folders"),
-    ]);
-    if (generation !== refreshGeneration.current) return;
-    setNotes((previous) =>
-      JSON.stringify(previous) === JSON.stringify(n) ? previous : n,
-    );
-    setCaptures(c);
-    setJobs(j);
-    setProposals(p);
-    setFolders((previous) =>
-      previous.root === f.root &&
-      previous.folders.join("\n") === f.folders.join("\n")
-        ? previous
-        : f,
-    );
-    if (workspaceLibrary.current !== next.vault.id) {
-      workspaceLibrary.current = next.vault.id;
-      let saved = "";
-      try {
-        saved = localStorage.getItem(workspaceKey(next.vault.id)) || "";
-      } catch {}
-      setWorkspace(f.folders.includes(saved) ? saved : "");
+    loadingLists.current = generation;
+    if (force) applied.current = null;
+    try {
+      const next = await api("GET", "/status");
+      if (generation !== refreshGeneration.current) return;
+      const old = statusRef.current;
+      if (
+        old &&
+        (old.vault?.id !== next.vault?.id ||
+          old.vault?.scope !== next.vault?.scope)
+      ) {
+        // Drop vault-specific editors, pending requests and recovery keys together.
+        onVaultChanged();
+        return;
+      }
+      const session = sessionGeneration();
+      const { updates, changed } = await readWorkspace(
+        session === appliedSession.current ? applied.current : null,
+        next,
+        <T,>(route: string) => api<T>("GET", route),
+      );
+      if (generation !== refreshGeneration.current) return;
+      if (sessionGeneration() !== session) {
+        // Avoid a retry loop if the service keeps replacing its session.
+        if (force) throw new Error("知识库连接不稳定，将在下次刷新时重试。");
+        return refreshLists(true);
+      }
+      if (JSON.stringify(old) !== JSON.stringify(next)) {
+        setStatus(next);
+        statusRef.current = next;
+        document.documentElement.dataset.theme = normalizeTheme(next.theme);
+      }
+      if (!next.vault) return;
+      applied.current = next;
+      appliedSession.current = session;
+      const {
+        notes: n,
+        captures: c,
+        jobs: j,
+        proposals: p,
+        folders: f,
+      } = updates;
+      if (n) {
+        setNotes((previous) =>
+          JSON.stringify(previous) === JSON.stringify(n) ? previous : n,
+        );
+        // A note open can still be in flight when this list arrives.
+        pendingTabReads.current = new Map(n.map((note) => [note.path, note]));
+      }
+      if (c) setCaptures(c);
+      if (j) setJobs(j);
+      if (p) setProposals(p);
+      if (f) {
+        setFolders((previous) =>
+          previous.root === f.root &&
+          previous.folders.join("\n") === f.folders.join("\n")
+            ? previous
+            : f,
+        );
+        if (workspaceLibrary.current !== next.vault.id) {
+          workspaceLibrary.current = next.vault.id;
+          let saved = "";
+          try {
+            saved = localStorage.getItem(workspaceKey(next.vault.id)) || "";
+          } catch {}
+          setWorkspace(f.folders.includes(saved) ? saved : "");
+        }
+      }
+      if (changed.has("tasks") || changed.has("issues") || c)
+        setInboxChanges((prev) => ({
+          tasks: prev.tasks + Number(changed.has("tasks")),
+          issues: prev.issues + Number(changed.has("issues")),
+          captures: prev.captures + Number(!!c),
+        }));
+      await reconcileEditors(generation);
+    } catch (error) {
+      if (generation !== refreshGeneration.current) return;
+      applied.current = null;
+      throw error;
+    } finally {
+      if (loadingLists.current === generation) loadingLists.current = 0;
     }
+  }
+  async function reconcileEditors(generation: number) {
     for (const path of Object.keys(tabs.current)) {
-      const tab = tabs.current[path],
-        latest = n.find((x) => x.path === path);
-      if (!latest || latest.hash === tab.hash || saves.current[path]) continue;
+      if (generation !== refreshGeneration.current) return;
+      const tab = tabs.current[path];
+      const latest = pendingTabReads.current.get(path);
+      if (!latest || latest.missing || !tab) continue;
+      if (
+        latest.hash === tab.hash ||
+        (tab.status === "conflict" && latest.hash === tab.latest?.hash)
+      ) {
+        pendingTabReads.current.delete(path);
+        continue;
+      }
+      if (saves.current[path]) continue;
       try {
         const version = tab.generation,
           hash = tab.hash;
@@ -373,6 +459,8 @@ export default function App() {
           saves.current[path]
         )
           continue;
+        pendingTabReads.current.delete(path);
+        if (remote.hash === tab.hash) continue;
         if (!tab.dirty) {
           tab.note = remote;
           tab.content =
@@ -566,7 +654,12 @@ export default function App() {
   }
   useEffect(() => {
     void refresh().catch((e) => notify(e.message, true));
-    const timer = setInterval(() => void refresh().catch(() => {}), 5000);
+    const timer = setInterval(() => {
+      if (!loadingLists.current) void refresh().catch(() => {});
+    }, 5000);
+    const reconnect = () =>
+      void refreshLists(true).catch((e) => notify(e.message, true));
+    window.addEventListener("online", reconnect);
     const unregister = window.workbench?.onFlush(flushAll);
     const captureOff = window.workbench?.onCapture(() => {
       void refresh();
@@ -599,7 +692,7 @@ export default function App() {
       )
         return;
       resuming = true;
-      void api("POST", "/refresh")
+      void api("POST", "/refresh", { incremental: true })
         .then(() => refresh())
         .catch((error) => notify(error.message, true))
         .finally(() => {
@@ -612,6 +705,9 @@ export default function App() {
     window.addEventListener("keydown", key);
     return () => {
       clearInterval(timer);
+      refreshGeneration.current++;
+      openGeneration.current++;
+      window.removeEventListener("online", reconnect);
       unregister?.();
       captureOff?.();
       window.removeEventListener("focus", resume);
@@ -1505,7 +1601,7 @@ export default function App() {
             onClick={() =>
               void api("POST", "/refresh")
                 .then(async (result) => {
-                  await refresh();
+                  await refreshLists(true);
                   const pending = result.imports?.pending?.length || 0;
                   notify(
                     pending
@@ -1911,6 +2007,7 @@ export default function App() {
           </div>
         ) : view === "inbox" ? (
           <CollectionInbox
+            changes={inboxChanges}
             registerLeave={(guard) => {
               inboxLeave.current = guard;
             }}
@@ -3087,7 +3184,7 @@ export default function App() {
         onNavigate={(next) => void navigate(next)}
         onRefresh={() =>
           void api("POST", "/refresh")
-            .then(() => refresh())
+            .then(() => refreshLists(true))
             .then(() => notify("已重新读取知识库"))
             .catch((e) => notify(e.message, true))
         }

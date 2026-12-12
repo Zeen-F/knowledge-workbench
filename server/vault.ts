@@ -99,6 +99,10 @@ export class Vault {
   dataDir: string;
   db: DatabaseSync;
   warnings: string[] = [];
+  folderRevision = 0;
+  draftRevision = 0;
+  private knownFolders = new Set<string>();
+  private unreadableDrafts = new Set<string>();
   private scanSignatures = new Map<string, string>();
   private scanAuditOffset = 0;
   private rebuildRelations: boolean;
@@ -314,6 +318,8 @@ export class Vault {
         throw new AppError("此处已有同名文件或文件夹", 409);
       throw error;
     }
+    this.knownFolders.add(folder);
+    this.folderRevision++;
     return { path: folder };
   }
   private userFolder(folder: string) {
@@ -465,6 +471,9 @@ export class Vault {
     this.db
       .prepare("UPDATE notes SET missing=1 WHERE instr(path,?)=1")
       .run(folder + "/");
+    for (const name of this.knownFolders)
+      if (inFolder(name, folder)) this.knownFolders.delete(name);
+    this.folderRevision++;
     return receipt;
   }
   restoreFolder(receipt: DeletedFolder) {
@@ -818,14 +827,23 @@ export class Vault {
     }
     return n;
   }
-  scan(options: { incremental?: boolean; auditLimit?: number } = {}) {
+  scan(
+    options: {
+      incremental?: boolean;
+      auditLimit?: number;
+      includeNotes?: boolean;
+    } = {},
+  ) {
     this.warnings = [];
+    const folders = new Set<string>();
+    const changedDrafts: { id: string; path: string }[] = [];
+    const draftRoot = this.managed + "/Drafts/";
     const seen = new Set<string>();
     let complete = true;
     const candidates: { file: string; relative: string }[] = [];
     const oldNotes = new Map(
       (
-        this.db.prepare("SELECT path,hash,missing FROM notes").all() as Row[]
+        this.db.prepare("SELECT path,id,hash,missing FROM notes").all() as Row[]
       ).map((row) => [row.path, row]),
     );
     const restore = this.db.prepare("UPDATE notes SET missing=0 WHERE path=?");
@@ -859,6 +877,12 @@ export class Vault {
         )
           continue;
         if (e.isDirectory()) {
+          if (
+            relative !== this.managed &&
+            isNoteFolder(relative, this.managed) &&
+            relativePathSchema.safeParse(relative).success
+          )
+            folders.add(relative);
           walk(file);
           continue;
         }
@@ -874,6 +898,14 @@ export class Vault {
       }
     };
     walk(this.scope);
+    if (
+      complete &&
+      (folders.size !== this.knownFolders.size ||
+        [...folders].some((name) => !this.knownFolders.has(name)))
+    ) {
+      this.knownFolders = folders;
+      this.folderRevision++;
+    }
     const auditLimit = Math.max(
       1,
       Math.min(1024, Math.floor(options.auditLimit || 128)),
@@ -904,6 +936,12 @@ export class Vault {
             ? this.index(relative)
             : null;
         if (!indexed && old?.missing) restore.run(relative);
+        if (relative.startsWith(draftRoot)) {
+          const recovered = this.unreadableDrafts.delete(relative);
+          if (recovered) this.draftRevision++;
+          if (indexed || old?.missing || recovered)
+            changedDrafts.push({ path: relative, id: indexed?.id ?? old!.id });
+        }
         const after = this.fileSignature(file);
         // A file changed during read/index: do not cache it as verified. Actual
         // save/move checks always read and hash disk independently of this cache.
@@ -912,20 +950,29 @@ export class Vault {
         else this.scanSignatures.delete(relative);
       } catch {
         this.scanSignatures.delete(relative);
+        if (
+          relative.startsWith(draftRoot) &&
+          !this.unreadableDrafts.has(relative)
+        ) {
+          this.unreadableDrafts.add(relative);
+          this.draftRevision++;
+        }
         complete = false;
         this.warnings.push(`文件暂不可读，保留旧索引：${relative}`);
       }
     }
     for (const relative of this.scanSignatures.keys())
       if (!seen.has(relative)) this.scanSignatures.delete(relative);
-    if (complete)
-      for (const row of this.db
-        .prepare("SELECT path FROM notes")
-        .all() as Row[])
-        if (!seen.has(row.path))
+    if (complete) {
+      for (const row of oldNotes.values()) {
+        if (!row.missing && !seen.has(row.path)) {
+          this.unreadableDrafts.delete(row.path);
           this.db
             .prepare("UPDATE notes SET missing=1 WHERE path=?")
             .run(row.path);
+        }
+      }
+    }
     if (complete && this.rebuildRelations) {
       this.db
         .prepare(
@@ -934,7 +981,11 @@ export class Vault {
         .run(LINK_INDEX_VERSION);
       this.rebuildRelations = false;
     }
-    return { notes: this.list(), warnings: this.warnings };
+    return {
+      notes: options.includeNotes === false ? [] : this.list(),
+      warnings: this.warnings,
+      changedDrafts,
+    };
   }
   list() {
     return (
@@ -1023,14 +1074,17 @@ export class Vault {
       this.draftFile(relative),
       JSON.stringify({ path: relative, content, baseHash, savedAt: now() }),
     );
+    if (relative.startsWith(this.managed + "/Drafts/")) this.draftRevision++;
   }
   clearDraft(relative: string, content?: string) {
     const file = this.draftFile(relative);
     if (
       fs.existsSync(file) &&
       (content === undefined || JSON.parse(readUtf8(file)).content === content)
-    )
+    ) {
       fs.unlinkSync(file);
+      if (relative.startsWith(this.managed + "/Drafts/")) this.draftRevision++;
+    }
   }
   backup(relative: string, content: string, reason: string) {
     const id = randomUUID();

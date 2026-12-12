@@ -1,10 +1,11 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Capture } from "../shared/contracts";
 import { api } from "./client";
 import { Modal } from "./Panels";
 
 export function CaptureTrash({
   taskId,
+  revision,
   targets,
   visibleIds,
   onClose,
@@ -13,6 +14,7 @@ export function CaptureTrash({
   enabled,
 }: {
   taskId: string;
+  revision: number;
   targets: Capture[];
   visibleIds: string[];
   onClose: () => void;
@@ -23,37 +25,45 @@ export function CaptureTrash({
   const [open, setOpen] = useState(false);
   const [trash, setTrash] = useState<Capture[]>([]);
   const [undo, setUndo] = useState<string[]>([]);
-  const [busy, setBusy] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [reading, setReading] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const busy = saving || reading;
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const locked = useRef(false);
   const trigger = useRef<HTMLButtonElement>(null);
-  const load = async () =>
-    setTrash(
-      await api<Capture[]>(
-        "GET",
-        "/captures?deleted=true&taskId=" + encodeURIComponent(taskId),
-      ),
-    );
-  async function showTrash() {
+  useEffect(() => {
+    if (!open) return;
+    let current = true;
+    setReading(true);
+    void api<Capture[]>(
+      "GET",
+      "/captures?deleted=true&taskId=" + encodeURIComponent(taskId),
+    )
+      .then((items) => {
+        if (current) setTrash(items);
+      })
+      .catch((e) => {
+        if (current) setError("读取已删除材料失败：" + e.message);
+      })
+      .finally(() => {
+        if (current) setReading(false);
+      });
+    return () => {
+      current = false;
+    };
+  }, [open, revision, retry, taskId]);
+  function showTrash() {
     if (locked.current) return;
-    setOpen(true);
     setError("");
-    setBusy(true);
-    locked.current = true;
-    try {
-      await load();
-    } catch (e) {
-      setError("读取已删除材料失败：" + (e as Error).message);
-    } finally {
-      setBusy(false);
-      locked.current = false;
-    }
+    setOpen(true);
+    setRetry((n) => n + 1);
   }
   async function change(ids: string[], deleted: boolean) {
     if (locked.current) return;
     locked.current = true;
-    setBusy(true);
+    setSaving(true);
     setError("");
     let saved = false;
     try {
@@ -76,7 +86,6 @@ export function CaptureTrash({
           : `已恢复 ${ids.length} 份材料。`,
       );
       await refresh();
-      if (open) await load();
     } catch (e) {
       setError(
         (saved
@@ -85,7 +94,7 @@ export function CaptureTrash({
       );
     } finally {
       locked.current = false;
-      setBusy(false);
+      setSaving(false);
     }
   }
   const hidden = targets.filter((c) => !visibleIds.includes(c.id)).length;

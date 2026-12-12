@@ -37,6 +37,13 @@ import {
 const sourceTask =
   "COALESCE(NULLIF(json_extract(s.ref, '$.taskId'), ''), 'history')";
 
+type TransferBinding = {
+  transfer_id: string;
+  owner: string;
+  path: string | null;
+  asset: string | null;
+  revision: number | null;
+};
 export class Captures {
   readonly reviews: SourceReviews;
   constructor(public vault: Vault) {
@@ -620,43 +627,51 @@ export class Captures {
     return bytes;
   }
   private signatures = new Map<string, string>();
-  private packetSignature(id: string) {
-    // Only the background timer may skip unchanged files. Explicit refresh,
+  private packetSignature(
+    id: string,
+    directory: string,
+    binding: TransferBinding,
+  ) {
+    // Only incremental scans may skip unchanged files. Explicit refresh,
     // review and every AI handoff always read the bytes again.
     try {
-      const base = exportsPath(this.vault) + "/" + id + "/";
+      if (!binding.path) return undefined;
+      const base = directory + "/" + id + "/";
       const files = ["manifest.json", ".request.json", "selection.png"].map(
         (name) => safePath(this.vault.root, base + name),
       );
-      const owner = this.reviews.owner(id);
-      if (owner) {
-        const item = this.get(owner);
-        files.push(this.vault.absolute(item.path));
-        if (item.ref.assetPath)
-          files.push(this.vault.absolute(item.ref.assetPath));
-      }
-      return files
-        .map((file) => {
-          const stat = fs.statSync(file, {
-            bigint: true,
-            throwIfNoEntry: false,
-          });
-          return stat
-            ? [
-                file,
-                stat.dev,
-                stat.ino,
-                stat.size,
-                stat.mtimeNs,
-                stat.ctimeNs,
-              ].join(":")
-            : "-";
-        })
-        .join("|");
+      files.push(this.vault.absolute(binding.path));
+      if (binding.asset) files.push(this.vault.absolute(binding.asset));
+      return (
+        binding.owner +
+        ":" +
+        binding.revision +
+        ":" +
+        files
+          .map((file) => {
+            const stat = fs.statSync(file, {
+              bigint: true,
+              throwIfNoEntry: false,
+            });
+            return stat
+              ? [
+                  file,
+                  stat.dev,
+                  stat.ino,
+                  stat.size,
+                  stat.mtimeNs,
+                  stat.ctimeNs,
+                  stat.mode,
+                ].join(":")
+              : "-";
+          })
+          .join("|")
+      );
     } catch {
       return undefined;
     }
   }
+  issueRevision = 0;
   issues: { id: string; state: string; reason: string }[] = [];
   importPaperdesk(background = false) {
     let imported = 0;
@@ -667,8 +682,10 @@ export class Captures {
       issues.push({ id, state, reason });
     };
     const transfers = new Set<string>();
+    let directory: string | undefined;
     try {
-      const root = safePath(this.vault.root, exportsPath(this.vault));
+      directory = exportsPath(this.vault);
+      const root = safePath(this.vault.root, directory);
       for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
         if (
           entry.isDirectory() &&
@@ -682,21 +699,35 @@ export class Captures {
       if (problem.state !== "missing")
         addIssue("Exports", problem.state, problem.reason);
     }
-    // Continue to check known identities if the package disappears, including
-    // legacy rows for which no durable receipt has yet been captured.
-    for (const row of this.vault.db
+    // Resolve all owner paths together. A durable receipt wins even if its
+    // source row disappeared. No source Markdown or review baseline is loaded.
+    const known = this.vault.db
       .prepare(
-        "SELECT transfer_id FROM sources WHERE transfer_id IS NOT NULL UNION SELECT transfer_id FROM source_receipts WHERE vault_id=? AND source_id IS NOT NULL",
+        `
+      WITH transfers AS (
+        SELECT transfer_id FROM sources WHERE transfer_id IS NOT NULL
+        UNION SELECT transfer_id FROM source_receipts WHERE vault_id=? AND source_id IS NOT NULL
       )
-      .all(this.reviews.key))
-      transfers.add(String(row.transfer_id));
+      SELECT t.transfer_id, COALESCE(r.source_id, linked.id) AS owner, s.path,
+             CASE WHEN json_valid(s.ref) THEN json_extract(s.ref, '$.assetPath') END AS asset, r.revision
+      FROM transfers t
+      LEFT JOIN source_receipts r ON r.vault_id=? AND r.transfer_id=t.transfer_id
+      LEFT JOIN sources linked ON linked.transfer_id=t.transfer_id
+      LEFT JOIN sources s ON s.id=COALESCE(r.source_id, linked.id)`,
+      )
+      .all(this.reviews.key, this.reviews.key) as TransferBinding[];
+    const bindings = new Map(known.map((row) => [row.transfer_id, row]));
+    for (const id of bindings.keys()) transfers.add(id);
+    for (const id of this.signatures.keys())
+      if (!bindings.has(id)) this.signatures.delete(id);
     for (const id of transfers) {
-      const signature = this.packetSignature(id);
-      if (background && signature && this.signatures.get(id) === signature) {
-        const previous = this.issues.find((item) => item.id === id);
-        if (previous) addIssue(id, previous.state, previous.reason);
+      const binding = bindings.get(id);
+      const signature =
+        binding && directory && this.packetSignature(id, directory, binding);
+      // Only fully observed packets receive a signature. Missing assets,
+      // partial manifests and uncertain reads stay eligible on every scan.
+      if (background && signature && this.signatures.get(id) === signature)
         continue;
-      }
       this.signatures.delete(id);
       const read = readPacket(this.vault, id);
       try {
@@ -756,6 +787,8 @@ export class Captures {
         );
       }
     }
+    if (JSON.stringify(issues) !== JSON.stringify(this.issues))
+      this.issueRevision++;
     this.issues = issues;
     return { imported, pending, issues };
   }

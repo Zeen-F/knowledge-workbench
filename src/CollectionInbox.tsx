@@ -3,7 +3,11 @@ import type { CollectionTask } from "../shared/contracts";
 import { api } from "./client";
 import { Inbox, Modal } from "./Panels";
 
-type Props = Omit<ComponentProps<typeof Inbox>, "taskId" | "registerGuard"> & {
+type Props = Omit<
+  ComponentProps<typeof Inbox>,
+  "taskId" | "registerGuard" | "trashRevision"
+> & {
+  changes: { tasks: number; issues: number; captures: number };
   registerLeave: (guard: (() => Promise<boolean>) | null) => void;
   onCancel: () => void;
 };
@@ -26,8 +30,16 @@ export function CollectionInbox(props: Props) {
   const leaving = useRef(false);
   const currentProps = useRef(props);
   currentProps.current = props;
-  const load = () =>
-    api<CollectionTask[]>("GET", "/collection-tasks").then(setTasks);
+  const taskRequest = useRef(0);
+  async function load() {
+    const request = ++taskRequest.current;
+    try {
+      const items = await api<CollectionTask[]>("GET", "/collection-tasks");
+      if (mounted.current && request === taskRequest.current) setTasks(items);
+    } catch (e) {
+      if (mounted.current && request === taskRequest.current) throw e;
+    }
+  }
   async function leave() {
     if (locked.current || leaving.current) return false;
     leaving.current = true;
@@ -45,16 +57,31 @@ export function CollectionInbox(props: Props) {
   useEffect(() => {
     mounted.current = true;
     currentProps.current.registerLeave(leave);
-    void load().catch((e) => setError(e.message));
-    void api<{ id: string; reason: string }[]>("GET", "/paperdesk/issues")
-      .then(setIssues)
-      .catch((e) => setError(e.message));
     return () => {
       mounted.current = false;
       currentProps.current.registerLeave(null);
       void activate(null).catch(() => {});
     };
   }, []);
+  useEffect(() => {
+    void load().catch((e) => setError(e.message));
+    return () => {
+      taskRequest.current++;
+    };
+  }, [props.changes.tasks]);
+  useEffect(() => {
+    let current = true;
+    void api<{ id: string; reason: string }[]>("GET", "/paperdesk/issues")
+      .then((items) => {
+        if (current) setIssues(items);
+      })
+      .catch((e) => {
+        if (current) setError(e.message);
+      });
+    return () => {
+      current = false;
+    };
+  }, [props.changes.issues]);
   async function select(task: CollectionTask) {
     if (locked.current) return;
     locked.current = true;
@@ -124,7 +151,9 @@ export function CollectionInbox(props: Props) {
     createdAt: "",
     updatedAt: "",
     ended: false,
-    count: props.captures.filter((c) => !c.ref.taskId).length,
+    count: props.captures.filter(
+      (c) => (c.ref.taskId || "history") === "history",
+    ).length,
   };
   return (
     <>
@@ -146,6 +175,7 @@ export function CollectionInbox(props: Props) {
           {...props}
           key={active.id}
           taskId={active.id}
+          trashRevision={props.changes.captures}
           registerGuard={(fn) => {
             guard.current = fn;
           }}

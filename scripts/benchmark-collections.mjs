@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { mock } from "node:test";
+import { readWorkspace } from "../shared/workspace-refresh.ts";
 import { startService } from "../server/app.ts";
 
 export async function benchmarkCollections({
@@ -50,18 +51,27 @@ export async function benchmarkCollections({
     await measure("capture-list", async () =>
       assert.equal((await api("/captures")).length, size),
     );
-    // App.refresh with a bound vault and no editor tabs. CollectionInbox.load
-    // requests the task list separately, only when the inbox opens or changes.
-    await measure("ui-refresh", async () => {
-      assert.equal((await api("/status")).vault.id, service.vaultId);
-      const [notes, items, jobs, proposals, folders] = await Promise.all(
-        ["/notes", "/captures", "/jobs", "/proposals", "/folders"].map(
-          (route) => api(route),
-        ),
-      );
+    // Exercise the same renderer plan for initial load and steady-state polling.
+    // The inbox loads its task picker separately.
+    let cursor;
+    await measure("ui-full-refresh", async () => {
+      const status = await api("/status");
+      assert.equal(status.vault.id, service.vaultId);
+      const {
+        updates: { notes, captures: items, jobs, proposals, folders },
+      } = await readWorkspace(null, status, api);
       assert.equal(items.length, size);
       assert.ok(notes.length > 0 && folders.root);
       assert.equal(jobs.length + proposals.length, 0);
+      cursor = status;
+    });
+    await measure("ui-refresh", async () => {
+      const status = await api("/status");
+      assert.equal(status.vault.id, service.vaultId);
+      const { updates, changed } = await readWorkspace(cursor, status, api);
+      assert.equal(changed.size, 0);
+      assert.deepEqual(updates, {});
+      cursor = status;
     });
     await measure("background-scan", () => {
       mock.timers.tick(5000);

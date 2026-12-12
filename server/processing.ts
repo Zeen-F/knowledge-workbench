@@ -1327,12 +1327,16 @@ export class Processing {
       }
     });
   }
-  rebuildProposals() {
-    for (const n of this.vault
-      .list()
-      .filter(
-        (n) => !n.missing && n.path.startsWith(`${this.vault.managed}/Drafts/`),
-      )) {
+  rebuildProposals(changed?: { id: string; path: string }[]) {
+    const drafts =
+      changed ??
+      this.vault
+        .list()
+        .filter(
+          (n) =>
+            !n.missing && n.path.startsWith(`${this.vault.managed}/Drafts/`),
+        );
+    for (const n of drafts) {
       try {
         const doc = this.vault.read(n.path),
           p = doc.metadata.kb_proposal as any;

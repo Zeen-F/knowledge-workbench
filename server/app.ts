@@ -30,6 +30,7 @@ import {
 } from "./files.ts";
 import { openDatabase } from "./database.ts";
 import { Vault } from "./vault.ts";
+import { workspaceChanges } from "./workspace-changes.ts";
 import { resolveVaultSelection } from "../desktop/vault-selection.mjs";
 import { Captures } from "./capture.ts";
 import { Processing } from "./processing.ts";
@@ -238,6 +239,27 @@ export async function startService(options: ServiceOptions) {
     captures!.importPaperdesk();
     processing!.rebuildProposals();
   }
+  const revisions =
+    captures && process.env.KWB_FULL_LIST_REFRESH !== "1"
+      ? workspaceChanges(captures)
+      : null;
+  function scanBackground() {
+    if (!vault || !captures || !processing) return;
+    try {
+      const scan = vault.scan({ incremental: true, includeNotes: false });
+      if (scan.changedDrafts.length)
+        processing.rebuildProposals(scan.changedDrafts);
+    } catch {
+      vault.warnings.push("本轮笔记索引未完成，已保留上次记录。");
+    }
+    // A failed note walk must not prevent an arriving XiReader packet from
+    // being considered, even with no renderer or collection window open.
+    try {
+      captures.importPaperdesk(true);
+    } catch {
+      vault.warnings.push("本轮交换包检查未完成，将自动重试。");
+    }
+  }
   const app = express();
   app.disable("x-powered-by");
   const authorized = (candidate: string | undefined) => {
@@ -296,6 +318,7 @@ export async function startService(options: ServiceOptions) {
     res.json({
       service: PRODUCT,
       apiVersion: API_VERSION,
+      ...(revisions ? { revisions: revisions() } : {}),
       features: SERVICE_FEATURES,
       desktop: Boolean(options.desktop),
       capabilities: {
@@ -429,11 +452,15 @@ export async function startService(options: ServiceOptions) {
   app.post("/api/folders/restore", (req, res) => {
     res.json(vault!.restoreFolder(deletedFolderSchema.parse(req.body)));
   });
-  app.post("/api/refresh", (_req, res) => {
+  app.post("/api/refresh", (req, res) => {
+    if (req.body?.incremental === true) {
+      scanBackground();
+      return res.json({ ok: true });
+    }
     const scan = vault!.scan(),
       imports = captures!.importPaperdesk();
     processing!.rebuildProposals();
-    res.json({ ...scan, imports });
+    res.json({ notes: scan.notes, warnings: scan.warnings, imports });
   });
   app.get("/api/note", (req, res) =>
     res.json(vault!.read(route.parse(req.query).path)),
@@ -1281,14 +1308,7 @@ export async function startService(options: ServiceOptions) {
   });
   const port = (server.address() as any).port,
     baseUrl = `http://127.0.0.1:${port}`;
-  const timer = vault
-    ? setInterval(() => {
-        try {
-          vault.scan({ incremental: true });
-          captures!.importPaperdesk(true);
-        } catch {}
-      }, 5000)
-    : null;
+  const timer = vault ? setInterval(scanBackground, 5000) : null;
   timer?.unref();
   return {
     app,

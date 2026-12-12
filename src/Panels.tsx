@@ -276,6 +276,7 @@ export function useCodexCliStatus(enabled: boolean, includeCatalog = false) {
 
 export function Inbox({
   taskId,
+  trashRevision,
   registerGuard,
   vaultId,
   capabilities,
@@ -287,6 +288,7 @@ export function Inbox({
   refresh,
 }: {
   taskId: string;
+  trashRevision: number;
   registerGuard: (guard: () => Promise<boolean>) => void;
   vaultId: string;
   capabilities: Record<string, boolean>;
@@ -805,6 +807,7 @@ export function Inbox({
         </Modal>
       )}
       <CaptureTrash
+        revision={trashRevision}
         taskId={taskId}
         enabled={Boolean(capabilities.captureTrash)}
         targets={deleteTargets}
