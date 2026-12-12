@@ -832,6 +832,7 @@ export function Inbox({
         >
           <option value="all">全部类型</option>
           <option value="paperdesk">来自纸间</option>
+          <option value="ai-answer">AI 解读 · 待审核</option>
           <option value="image">截图与图片</option>
           <option value="markdown">Markdown 文档</option>
           <option value="pdf">PDF 文档</option>
@@ -878,6 +879,13 @@ export function Inbox({
               >
                 {isImageAsset(c.ref) ? (
                   <img src={assetUrl(c.ref.assetPath!)} alt={c.ref.title} />
+                ) : c.ref.aiAnswer ? (
+                  <div className="text-preview">
+                    {c.text
+                      .replace(/^\s*# AI 解读 · 待审核\s*/, "")
+                      .split("\n\n## 本轮参考\n")[0]
+                      .slice(0, 120)}
+                  </div>
                 ) : c.ref.document ? (
                   <div className="text-preview">
                     <strong>{materialKindLabel(c.ref.kind)}</strong>
@@ -913,8 +921,20 @@ export function Inbox({
                   {shortDate(c.ref.capturedAt)}
                 </small>
                 <h3>
-                  <button onClick={() => onOpen(c.path)}>{c.ref.title}</button>
+                  <button onClick={() => onOpen(c.path)}>
+                    {c.ref.aiAnswer?.documentTitle || c.ref.title}
+                  </button>
                 </h3>
+                {c.ref.aiAnswer && (
+                  <span>
+                    {c.ref.aiAnswer.page
+                      ? "PDF 第 " + c.ref.aiAnswer.page + " 页"
+                      : "本轮未附带阅读上下文"}
+                    {c.reviewState &&
+                      c.reviewState !== "valid" &&
+                      " · 来源待核对"}
+                  </span>
+                )}
                 {c.ref.paperdesk && (
                   <span>
                     PDF 第 {c.ref.paperdesk.page} 页

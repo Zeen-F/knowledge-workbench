@@ -11,6 +11,7 @@ type Review = {
   reason: string;
   stamp: string;
   canReview: boolean;
+  canCompare?: boolean;
   baseline?: Packet;
   packet?: Packet;
   ref?: SourceRef;
@@ -25,7 +26,9 @@ export function SourceReview({
   id,
   hash,
   dirty,
+  answer = false,
 }: {
+  answer?: boolean;
   id: string;
   hash: string;
   dirty: boolean;
@@ -100,6 +103,19 @@ export function SourceReview({
       : info?.status === "reviewed"
         ? "已人工核对"
         : "核对来源";
+  if (answer)
+    return (
+      <span
+        className="meta-pill"
+        title={dirty ? "保存后重新校验" : error || info?.reason}
+      >
+        {dirty || (!info && !error)
+          ? "AI 解读 · 待审核"
+          : info?.status === "valid"
+            ? "交换包校验通过 · 内容待审核"
+            : "AI 解读 · 来源待核对"}
+      </span>
+    );
   const source = info?.ref?.paperdesk;
   return (
     <>
@@ -198,6 +214,13 @@ export function SourceReview({
                       </p>
                     )}
                   </details>
+                  {info.canCompare &&
+                    !window.workbench?.panel &&
+                    info.baseline &&
+                    !dirty &&
+                    !["valid", "reviewed"].includes(info.status) && (
+                      <Comparison key={id + info.stamp + hash} id={id} />
+                    )}
                   {info.canReview && (
                     <p>
                       请对照原页核实要使用的引文和图片。确认只对当前证据生效，保留原有差异和个人评论，不会改写笔记。
@@ -230,5 +253,141 @@ export function SourceReview({
           document.body,
         )}
     </>
+  );
+}
+
+type Preview = {
+  ticket: string;
+  destination: string;
+  model: string;
+  sections: {
+    label: string;
+    text: string;
+    truncated: boolean;
+    missing: boolean;
+    image: string;
+  }[];
+  images: { sha256: string; data: string }[];
+};
+function Comparison({ id }: { id: string }) {
+  const [engine, setEngine] = useState("codex-cli");
+  const [preview, setPreview] = useState<Preview>();
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState("");
+  const [error, setError] = useState("");
+  const cancel = (ticket: string) =>
+    api("POST", "/paperdesk/review/cancel", { sourceId: id, ticket });
+  useEffect(() => {
+    if (!preview) return;
+    return () => {
+      void cancel(preview.ticket).catch(() => {});
+    };
+  }, [preview]);
+  const request = async () => {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    setResult("");
+    try {
+      if (!preview)
+        setPreview(
+          await api<Preview>("POST", "/paperdesk/review/preview", {
+            sourceId: id,
+            engine,
+          }),
+        );
+      else {
+        const response = await api<{ result: string }>(
+          "POST",
+          "/paperdesk/review/compare",
+          { sourceId: id, engine, ticket: preview.ticket, confirmed: true },
+        );
+        setResult(response.result);
+      }
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      if (preview) setPreview(undefined);
+      setBusy(false);
+    }
+  };
+  return (
+    <section>
+      <h3>AI 辅助核对</h3>
+      <p>
+        只对照下方列出的材料，不读取
+        PDF、关联笔记或聊天记录。结果仅供参考，不能代替人工确认。
+      </p>
+      <div className="paperdesk-review-actions">
+        <select
+          aria-label="差异核对引擎"
+          value={engine}
+          disabled={busy}
+          onChange={(e) => {
+            setPreview(undefined);
+            setResult("");
+            setError("");
+            setEngine(e.target.value);
+          }}
+        >
+          <option value="codex-cli">Codex CLI</option>
+          <option value="api">已配置的模型接口</option>
+        </select>
+        {!preview && (
+          <button className="secondary" disabled={busy} onClick={request}>
+            {busy ? "正在准备…" : "预览核对内容"}
+          </button>
+        )}
+      </div>
+      {preview && (
+        <>
+          <p>
+            发送至 {preview.destination} · {preview.model}
+          </p>
+          {preview.sections.map((part) => (
+            <div key={part.label}>
+              <strong>
+                {part.label} · {part.image}
+                {part.truncated ? " · 已截断" : ""}
+              </strong>
+              <pre>{part.missing ? "缺少摘录" : part.text}</pre>
+            </div>
+          ))}
+          {preview.images.map((image, i) => (
+            <figure key={image.sha256}>
+              <img
+                src={"data:image/png;base64," + image.data}
+                alt={"核对图 " + (i + 1)}
+              />
+              <figcaption>图 {i + 1}</figcaption>
+            </figure>
+          ))}
+          <div className="paperdesk-review-actions">
+            <button
+              className="secondary"
+              onClick={() =>
+                busy
+                  ? void cancel(preview.ticket).catch((e) =>
+                      setError(e.message),
+                    )
+                  : setPreview(undefined)
+              }
+            >
+              {busy ? "停止核对" : "取消"}
+            </button>
+            <button className="primary" disabled={busy} onClick={request}>
+              {busy ? "正在核对…" : "确认发送本次核对"}
+            </button>
+          </div>
+        </>
+      )}
+      {error && <p role="alert">{error}</p>}
+      {result && (
+        <>
+          <h3>AI 差异提示 · 未核对 PDF</h3>
+          <pre>{result}</pre>
+        </>
+      )}
+    </section>
   );
 }

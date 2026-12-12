@@ -29,6 +29,7 @@
     "test:mcp": "node --import tsx scripts/test-mcp.mjs",
     "test:panel": "node --import tsx scripts/test-panel.mjs",
     "test:paperdesk": "node --import tsx scripts/test-paperdesk.mjs",
+    "test:answer-exchange": "node --import tsx scripts/test-answer-exchange.mjs",
     "test:packaged-paperdesk": "node scripts/test-packaged-paperdesk.mjs",
     "test:codex-host": "node --import tsx scripts/test-codex-host.mjs",
     "test:capture": "node scripts/test-capture.mjs",

@@ -36,6 +36,8 @@ export class SourceUse {
     if (
       !ref?.paperdesk &&
       ref?.kind !== "paperdesk" &&
+      ref?.kind !== "ai-answer" &&
+      !ref?.aiAnswer &&
       !ref?.transferId &&
       !this.reviews.bySource(id) &&
       !this.reviews.indexed(id)?.transfer_id

@@ -1,7 +1,12 @@
 import fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { sourceRefSchema, type Note } from "../shared/contracts.ts";
+import { answerBody, answerRef } from "./answer-packet.ts";
+import {
+  sourceRefSchema,
+  type Note,
+  type AnswerPacket,
+} from "../shared/contracts.ts";
 import { AppError, digest, now } from "./files.ts";
 import {
   evidenceMarkdown,
@@ -96,7 +101,7 @@ export class SourceReviews {
     observation: {
       id?: string;
       path?: string;
-      baseline?: Packet;
+      baseline?: Packet | AnswerPacket;
       evidence?: unknown;
       conflict?: boolean;
       reason?: string;
@@ -109,6 +114,7 @@ export class SourceReviews {
     const { id, path, baseline, evidence } = observation;
     const details = JSON.stringify({
       packet: read.packet,
+      answer: read.answer,
       observedHash: read.observedHash,
       evidence,
     });
@@ -217,7 +223,7 @@ export class SourceReviews {
       stamp: version + "." + ((row?.revision || 0) + Number(changed)),
     };
   }
-  reserve(packet: Packet) {
+  reserve(packet: Packet | AnswerPacket) {
     // Record the validated original before writing a Markdown file. A crash
     // between the file creation and indexing must not lose that baseline.
     this.db
@@ -245,11 +251,13 @@ export class SourceReviews {
     }
     read ??= readPacket(this.vault, transfer);
     const packet = read.packet;
-    const baseline: Packet | undefined = row?.baseline
+    const received: Packet | AnswerPacket | undefined = row?.baseline
       ? JSON.parse(row.baseline)
       : ["valid", "legacy"].includes(read.state)
-        ? packet
+        ? (packet ?? read.answer)
         : undefined;
+    const baseline =
+      received?.schema === "paperdesk-capture/v1" ? received : undefined;
     let note: Note | undefined;
     try {
       note = this.vault.read(indexed.path);
@@ -285,6 +293,64 @@ export class SourceReviews {
         "SELECT 1 FROM notes WHERE id=? AND path<>? AND missing=0 LIMIT 1",
       )
       .get(id, indexed.path);
+    if (
+      received?.schema === "xireader-answer/v1" ||
+      read.answer ||
+      ref?.kind === "ai-answer"
+    ) {
+      const original =
+        received?.schema === "xireader-answer/v1" ? received : undefined;
+      const expected = original
+        ? { schema: "source-ref/v1", id, ...answerRef(original) }
+        : undefined;
+      // Compare the whole fixed prefix, even when model text contains personal headings.
+      const body = (note?.body ?? "")
+        .replace(/^\r?\n/, "")
+        .replaceAll("\r\n", "\n");
+      const matches = !!(
+        original &&
+        !duplicate &&
+        note?.id === id &&
+        indexed.transfer_id === transfer &&
+        isDeepStrictEqual(expected, ref) &&
+        isDeepStrictEqual(original, read.answer) &&
+        body.startsWith(answerBody(original).replaceAll("\r\n", "\n"))
+      );
+      const result = this.record(
+        transfer,
+        read,
+        {
+          id,
+          path: indexed.path,
+          baseline: received,
+          evidence: {
+            id: note?.id,
+            ref,
+            ...(!matches ? { bodyHash: digest(body) } : {}),
+          },
+          conflict:
+            (complete && !matches) ||
+            (read.state === "incomplete" && !!row?.baseline),
+          reason:
+            complete && (!matches || row?.conflict)
+              ? "AI 解读与收件记录不一致，请核对原始回答"
+              : undefined,
+        },
+        confirmation,
+      );
+      return {
+        ...result,
+        id,
+        transfer,
+        baseline: undefined,
+        packet: undefined,
+        ref,
+        block: "",
+        assetHash: undefined,
+        hash: note?.hash,
+        path: indexed.path,
+      };
+    }
     const identity = !!(
       !duplicate &&
       note &&

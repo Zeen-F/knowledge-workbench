@@ -2030,6 +2030,15 @@ export default function App() {
                         ↗
                       </button>
                     )}
+                    {Boolean((t.note.metadata.kb_source as any)?.aiAnswer) && (
+                      <SourceReview
+                        key={t.note.id}
+                        answer
+                        id={t.note.id}
+                        hash={t.hash}
+                        dirty={t.dirty}
+                      />
+                    )}
                     {Boolean((t.note.metadata.kb_source as any)?.paperdesk) && (
                       <SourceReview
                         key={t.note.id}

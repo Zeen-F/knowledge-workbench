@@ -1,5 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
+import { answerBody, answerRef, answerTitle } from "./answer-packet.ts";
+import type { AnswerPacket } from "../shared/contracts.ts";
 import { randomUUID } from "node:crypto";
 import {
   sourceRefSchema,
@@ -403,6 +405,7 @@ export class Captures {
     text = "",
     image,
     ref: supplied,
+    answer,
     requestId,
     taskId = "history",
   }: {
@@ -410,6 +413,7 @@ export class Captures {
     text?: string;
     image?: string;
     ref?: Partial<SourceRef>;
+    answer?: AnswerPacket;
     requestId?: string;
     taskId?: string;
   }) {
@@ -469,7 +473,9 @@ export class Captures {
       : ref.assetPath
         ? "![[" + ref.assetPath + "]]\n\n"
         : "";
-    const body = `# ${title}\n\n${evidence}## 我当时的想法\n\n${text}\n`;
+    const body = answer
+      ? answerBody(answer) + answer.comment + "\n"
+      : `# ${title}\n\n${evidence}## 我当时的想法\n\n${text}\n`;
     atomicWrite(
       this.vault.absolute(relative),
       formatMarkdown(
@@ -656,6 +662,23 @@ export class Captures {
           if (!["valid", "reviewed", "legacy"].includes(info.status))
             addIssue(id, info.status, info.reason);
           else if (signature) this.signatures.set(id, signature);
+          continue;
+        }
+        if (read.answer && read.state === "valid") {
+          if (process.env.KWB_DISABLE_ANSWER_IMPORT === "1") {
+            addIssue(id, "unsupported", "独立 AI 解读接收已暂停，原包仍保留");
+            continue;
+          }
+          const answer = read.answer;
+          this.reviews.reserve(answer);
+          const capture = this.add({
+            title: answerTitle,
+            answer,
+            ref: answerRef(answer),
+          });
+          const info = this.reviews.inspect(capture.id, read);
+          if (info.status !== "valid") addIssue(id, info.status, info.reason);
+          imported++;
           continue;
         }
         if (!packet || (read.state !== "valid" && read.state !== "legacy")) {

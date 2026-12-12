@@ -4,6 +4,7 @@ export type MaterialKind = "all" | Capture["ref"]["kind"];
 export const materialKindLabel = (kind: Capture["ref"]["kind"]) =>
   ({
     paperdesk: "来自纸间",
+    "ai-answer": "AI 解读 · 待审核",
     image: "截图与图片",
     text: "手写想法",
     markdown: "Markdown 文档",
@@ -29,6 +30,7 @@ export function filterMaterials(
       capture.ref.document?.originalName,
       capture.text,
       capture.path,
+      capture.ref.aiAnswer?.documentTitle,
       capture.ref.paperdesk?.title,
       capture.ref.paperdesk?.quote,
     ]

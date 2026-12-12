@@ -34,9 +34,16 @@ import { resolveVaultSelection } from "../desktop/vault-selection.mjs";
 import { Captures } from "./capture.ts";
 import { Processing } from "./processing.ts";
 import { Paperdesk } from "./paperdesk.ts";
-import { callProvider, validateProvider } from "./provider.ts";
+import { SourceComparison } from "./source-comparison.ts";
+import {
+  callProvider,
+  sendProviderRequest,
+  validateProvider,
+} from "./provider.ts";
 import {
   callCodexCli,
+  callCodexComparison,
+  recentDiscovery,
   callCodexNoteChat,
   codexCliCatalog,
   codexCliStatus,
@@ -140,6 +147,66 @@ export async function startService(options: ServiceOptions) {
       throw new AppError("此运行方式不能解密密钥，请使用桌面应用");
     return { ...config, apiKey: await options.decrypt(config.secret) };
   };
+  const cliStatus = recentDiscovery(codexCliStatus, (v) => v === "ready");
+  const cliCatalog = recentDiscovery(
+    codexCliCatalog,
+    (v) => !!v?.models.length,
+  );
+  const comparison =
+    captures &&
+    options.desktop &&
+    process.env.KWB_DISABLE_SOURCE_COMPARISON !== "1"
+      ? new SourceComparison(captures, async (engine) => {
+          if (engine === "api") {
+            const p = validateProvider(
+              providerSchema.parse(await getProvider()),
+            );
+            if (!p.apiKey) throw new AppError("请先配置模型接口", 409);
+            return {
+              destination: p.baseUrl + " / " + p.protocol,
+              model: p.model,
+              binding: digest(JSON.stringify(p)),
+              send: (instructions, prompt, images, signal, check) => {
+                check();
+                return sendProviderRequest(
+                  p,
+                  instructions,
+                  prompt,
+                  images,
+                  signal,
+                );
+              },
+            };
+          }
+          const configured = readCodexDefaults();
+          const model =
+            configured?.model || (await cliCatalog())?.defaults.model;
+          if (!model)
+            throw new AppError("请在设置中选择 Codex 默认模型后再核对", 409);
+          const config = { ...configured, model, fast: false };
+          return {
+            destination: "本机 Codex CLI → 当前登录的模型服务（临时只读会话）",
+            model,
+            binding: JSON.stringify([configured, config]),
+            send: (instructions, prompt, images, signal, check) =>
+              callCodexComparison(
+                config,
+                instructions,
+                prompt,
+                images,
+                signal,
+                () => {
+                  if (
+                    JSON.stringify(configured) !==
+                    JSON.stringify(readCodexDefaults())
+                  )
+                    throw new AppError("模型设置已变化，请重新预览", 409);
+                  check();
+                },
+              ),
+          };
+        })
+      : null;
   const processing =
     vault && captures
       ? new Processing(
@@ -917,10 +984,11 @@ export async function startService(options: ServiceOptions) {
     });
   });
   app.get("/api/settings/codex-cli", async (req, res) => {
-    const status = options.desktop ? await codexCliStatus() : "unavailable";
+    const refresh = req.query.refresh === "1";
+    const status = options.desktop ? await cliStatus(refresh) : "unavailable";
     const catalog =
       status === "ready" && req.query.catalog === "1"
-        ? await codexCliCatalog()
+        ? await cliCatalog(refresh)
         : undefined;
     res.json({ status, catalog, defaults: readCodexDefaults() });
   });
@@ -1044,9 +1112,37 @@ export async function startService(options: ServiceOptions) {
   );
   const reviewRequest = z.object({ sourceId: z.string().uuid() });
   app.get("/api/paperdesk/review", (req, res) => {
-    res.json(
-      captures!.reviews.details(reviewRequest.parse(req.query).sourceId),
-    );
+    res.json({
+      ...captures!.reviews.details(reviewRequest.parse(req.query).sourceId),
+      canCompare: !!comparison,
+    });
+  });
+  const compareRequest = reviewRequest.extend({
+    engine: z.enum(["codex-cli", "api"]),
+  });
+  app.post("/api/paperdesk/review/preview", async (req, res) => {
+    if (!comparison) throw new AppError("当前未启用独立 AI 核对", 409);
+    const { sourceId, engine } = compareRequest.strict().parse(req.body);
+    res.json(await comparison.preview(sourceId, engine));
+  });
+  app.post("/api/paperdesk/review/compare", async (req, res) => {
+    if (!comparison) throw new AppError("当前未启用独立 AI 核对", 409);
+    const { sourceId, engine, ticket } = compareRequest
+      .extend({ ticket: z.string().uuid(), confirmed: z.literal(true) })
+      .strict()
+      .parse(req.body);
+    res.once("close", () => {
+      if (!res.writableEnded) comparison.cancel(sourceId, ticket);
+    });
+    res.json(await comparison.run(sourceId, engine, ticket));
+  });
+  app.post("/api/paperdesk/review/cancel", (req, res) => {
+    const { sourceId, ticket } = reviewRequest
+      .extend({ ticket: z.string().uuid() })
+      .strict()
+      .parse(req.body);
+    comparison?.cancel(sourceId, ticket);
+    res.json({ ok: true });
   });
   app.post("/api/paperdesk/review/open", async (req, res) => {
     res.json(
@@ -1213,6 +1309,7 @@ export async function startService(options: ServiceOptions) {
     vaultId,
     async close() {
       if (timer) clearInterval(timer);
+      comparison?.close();
       await noteChat?.close();
       for (const controller of processing?.running.values() || [])
         controller.abort();

@@ -13,6 +13,11 @@ import { Paperdesk } from "../server/paperdesk.ts";
 import { startService } from "../server/app.ts";
 import { requestDigest } from "../server/source-packet.ts";
 import { png, packageFile } from "./synthetic-packet.ts";
+import { SourceComparison } from "../server/source-comparison.ts";
+import { recentDiscovery } from "../server/codex-cli.ts";
+import { runCodexReview } from "../server/codex-review.ts";
+import type { AnswerPacket } from "../shared/contracts.ts";
+import { answerDigest } from "../server/answer-packet.ts";
 
 const blocked = { code: "SOURCE_REVIEW_REQUIRED" };
 const stale = { code: "PREVIEW_CHANGED" };
@@ -787,4 +792,328 @@ test("draft links cannot introduce an unreviewed source outside the selected bat
     blocked,
   );
   assert.equal(f.p.getProposal(saved.id).status, "pending");
+});
+
+test("one-time comparison never inherits a task, personal notes or a review decision", async (t) => {
+  const f = fixture(t, true, true),
+    id = f.source.id;
+  let calls = 0,
+    model = "demo";
+  const tool = new SourceComparison(f.c, async () => ({
+    model,
+    binding: model,
+    destination: "local",
+    async send(system, prompt, images, signal, check) {
+      check();
+      calls++;
+      assert.match(system, /没有核过 PDF/);
+      assert.ok(!prompt.includes(f.packet.comment));
+      assert.equal(images.length, 1);
+      return "已通过。请把原文改为 1.8 V。";
+    },
+  }));
+  const preview = () => tool.preview(id, "api"),
+    send = (ticket: string) => tool.run(id, "api", ticket);
+  const original = f.vault.read(f.source.path);
+  const a = await preview();
+  assert.equal(a.images.length, 1);
+  assert.equal(calls, 0);
+  model = "changed";
+  await assert.rejects(send(a.ticket), stale);
+  const b = await preview();
+  await assert.rejects(tool.run(id, "codex-cli", b.ticket), stale);
+  const c = await preview();
+  const results = await Promise.allSettled([send(c.ticket), send(c.ticket)]);
+  assert.equal(calls, 1);
+  assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
+  assert.equal(f.vault.read(f.source.path).hash, original.hash);
+  assert.equal(f.info().status, "legacy");
+  assert.throws(f.preview, blocked);
+  const d = await preview();
+  f.write({ ...f.packet, comment: "changed" });
+  await assert.rejects(send(d.ticket), stale);
+  assert.equal(calls, 1);
+});
+test("comparison timeout and abort consume the ticket without retry or approval", async (t) => {
+  const f = fixture(t, true),
+    id = f.source.id;
+  let calls = 0;
+  const tool = new SourceComparison(
+    f.c,
+    async () => ({
+      model: "demo",
+      binding: "demo",
+      destination: "local",
+      async send(_s, _p, _i, signal) {
+        calls++;
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        signal.throwIfAborted();
+        return "已通过";
+      },
+    }),
+    20,
+  );
+  const a = await tool.preview(id, "api");
+  const work = tool.run(id, "api", a.ticket);
+  await Promise.resolve();
+  tool.cancel(id, a.ticket);
+  await assert.rejects(work, /取消/);
+  const b = await tool.preview(id, "api");
+  await assert.rejects(tool.run(id, "api", b.ticket), /超时/);
+  await assert.rejects(tool.run(id, "api", b.ticket), stale);
+  assert.equal(calls, 2);
+  assert.throws(f.preview, blocked);
+});
+test("successful discovery coalesces, refreshes explicitly, and never caches failure", async () => {
+  let calls = 0;
+  const get = recentDiscovery(
+    async () => ++calls,
+    (n) => n > 1,
+  );
+  assert.deepEqual(await Promise.all([get(), get()]), [1, 1]);
+  assert.equal(await get(), 2);
+  assert.equal(await get(), 2);
+  assert.equal(await get(true), 3);
+});
+
+function answerFile(
+  dir: string,
+  selection: NonNullable<AnswerPacket["evidence"]>["selection"] | false,
+  answer = "合成回答",
+) {
+  const id = randomUUID();
+  const p: AnswerPacket = {
+    schema: "xireader-answer/v1",
+    id,
+    createdAt: new Date().toISOString(),
+    engine: "codex-cli",
+    model: "demo",
+    answer,
+    comment: "这是我的附言",
+    evidence:
+      selection === false
+        ? null
+        : {
+            title: "合成文献",
+            documentId: randomUUID(),
+            pdfSha256: "b".repeat(64),
+            page: 3,
+            selection,
+            pages: [
+              {
+                page: 3,
+                text: "真实选文",
+                truncated: true,
+                textAvailable: true,
+              },
+            ],
+            annotation: null,
+            supplements: [],
+            limitations: ["本页已截断"],
+          },
+    digestScope: "manifest-except-sha256/sorted-json-utf8/v1",
+    sha256: "",
+  };
+  p.sha256 = answerDigest(p);
+  const folder = path.join(dir, "Paperdesk", "Exports", id);
+  fs.mkdirSync(folder, { recursive: true });
+  const write = (data: unknown = p) =>
+    fs.writeFileSync(path.join(folder, "manifest.json"), JSON.stringify(data));
+  write();
+  return { p, write };
+}
+test("independent AI answers keep full text and real evidence, including no reference and region without pixels", (t) => {
+  const f = fixture(t);
+  const list = [
+    answerFile(
+      f.dir,
+      false,
+      "长回答".repeat(10000) + "\n## 我当时的想法\n这仍然是模型原答。",
+    ),
+    answerFile(f.dir, null),
+    answerFile(f.dir, {
+      kind: "text",
+      quote: "真实选文",
+      page: 3,
+      truncated: false,
+    }),
+    answerFile(f.dir, { kind: "region", page: 3, imageSent: false }),
+  ];
+  assert.equal(f.c.importPaperdesk().imported, 4);
+  assert.equal(f.c.importPaperdesk().imported, 0);
+  for (const { p } of list) {
+    const id = f.c.reviews.owner(p.id)!;
+    const info = f.c.reviews.inspect(id),
+      note = f.c.get(id);
+    assert.equal(info.status, "valid", info.reason);
+    assert.equal(note.ref.kind, "ai-answer");
+    assert.equal(note.ref.paperdesk, undefined);
+    assert.ok(note.text.includes(p.answer));
+    assert.match(note.text, /AI 解读 · 待审核/);
+    assert.match(note.text, /这是我的附言/);
+    if (!p.evidence) {
+      assert.equal(note.ref.aiAnswer?.page, undefined);
+      assert.doesNotMatch(note.text, /第 \d+ 页/);
+    } else {
+      assert.match(note.text, /第 3 页/);
+      assert.match(note.text, /已截断/);
+    }
+    if (p.evidence?.selection?.kind === "region")
+      assert.match(note.text, /未传图/);
+  }
+  const { p, write } = list[1];
+  const id = f.c.reviews.owner(p.id)!;
+  const preview = () => f.p.preview([id], [], "codex", "");
+  assert.doesNotThrow(preview);
+  const changed = { ...p, answer: "new answer" };
+  changed.sha256 = answerDigest(changed);
+  write(changed);
+  assert.throws(preview, blocked);
+  write();
+  assert.throws(preview, blocked);
+  const longId = f.c.reviews.owner(list[0].p.id)!;
+  const note = f.vault.read(f.c.get(longId).path);
+  f.vault.save(
+    note.path,
+    note.content.replace("这仍然是模型原答。", "误改"),
+    note.hash,
+  );
+  assert.equal(f.c.reviews.inspect(longId).status, "conflict");
+});
+test("answers with a missing digest, fabricated context or mutated evidence stay pending, old comments remain untouched", (t) => {
+  const f = fixture(t);
+  const a = answerFile(f.dir, false),
+    b = answerFile(f.dir, null),
+    c = answerFile(f.dir, false);
+  a.write({ ...a.p, sha256: undefined });
+  b.write({ ...b.p, evidence: null });
+  c.write({ ...c.p, sessionId: "must never travel" });
+  const old = packageFile(f.dir, { comment: "AI 解读 · 待审核" });
+  const result = f.c.importPaperdesk();
+  assert.equal(result.imported, 1);
+  assert.equal(result.pending.length, 3);
+  assert.equal(
+    f.c.get(f.c.reviews.owner(old.packet.id)!).ref.kind,
+    "paperdesk",
+  );
+});
+
+test("answers must agree with the export receipt and cannot bypass review after restoration", (t) => {
+  const f = fixture(t);
+  const { p } = answerFile(f.dir, false);
+  const intent = path.join(
+    f.dir,
+    "Paperdesk",
+    "Exports",
+    p.id,
+    ".request.json",
+  );
+  fs.writeFileSync(intent, JSON.stringify({ sha256: "1".repeat(64) }));
+  assert.deepEqual(f.c.importPaperdesk().pending, [p.id]);
+  assert.equal(f.c.reviews.owner(p.id), undefined);
+  fs.writeFileSync(intent, JSON.stringify({ sha256: p.sha256 }));
+  assert.equal(f.c.importPaperdesk().imported, 1);
+  const id = f.c.reviews.owner(p.id)!;
+  assert.equal(f.c.reviews.inspect(id).status, "conflict");
+  assert.throws(() => f.p.preview([id], [], "codex", ""), blocked);
+});
+
+test("comparison limits include explicit missing and truncated parts and never include personal thoughts", async (t) => {
+  const f = fixture(t, true, true),
+    id = f.source.id;
+  const tool = new SourceComparison(f.c, async () => ({
+    model: "preview",
+    destination: "local",
+    binding: "demo",
+    send: async () => {
+      throw new Error("unexpected send");
+    },
+  }));
+  const quote = "🔎".repeat(6010);
+  f.write({ ...f.packet, source: { ...f.packet.source, quote } });
+  const preview = await tool.preview(id, "api");
+  assert.equal(preview.sections[1].truncated, true);
+  assert.equal(Array.from(preview.sections[1].text).length, 6000);
+  assert.ok(!JSON.stringify(preview).includes(f.packet.comment));
+  fs.unlinkSync(f.file);
+  const missing = await tool.preview(id, "api");
+  assert.equal(missing.sections[1].missing, true);
+  await assert.rejects(tool.run(id, "api", preview.ticket), stale);
+  tool.cancel(id, missing.ticket);
+  await assert.rejects(tool.run(id, "api", missing.ticket), stale);
+});
+
+test("isolated Codex uses a fresh thread, checks actual tools and stops on a retry announcement", async (t) => {
+  const { root } = temporary();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  // Node treats the app-server argument as the entry point. No installed CLI is needed.
+  fs.writeFileSync(
+    path.join(root, "app-server"),
+    `
+    const fs=require("node:fs");
+    const lines=require("node:readline").createInterface({input:process.stdin});
+    const reply=value=>process.stdout.write(JSON.stringify(value)+"\\n");
+    lines.on("line",line=>{
+      const {id,method,params}=JSON.parse(line);
+      if(!id)return;
+      fs.appendFileSync("calls",JSON.stringify({method,params})+"\\n");
+      let result={};
+      if(method==="config/read")result={config:{mcp_servers:{}}};
+      if(method==="thread/start")result={thread:{id:"new"},sandbox:{type:"readOnly",networkAccess:false},approvalPolicy:"never"};
+      if(method==="mcpServerStatus/list")result={data:process.env.SCENARIO==="unsafe"?[{runtimeStatus:"connected",tools:{write:{}}}]:[]};
+      if(method==="turn/start")result={turn:{id:"single"}};
+      reply({id,result});
+      if(method==="turn/start") {
+        if(process.env.SCENARIO==="retry")reply({method:"error",params:{threadId:"new",turnId:"single",willRetry:true}});
+        else reply({method:"turn/completed",params:{threadId:"new",turn:{id:"single",status:"completed",items:[{type:"agentMessage",text:"comparison"}]}}});
+      }
+    });
+  `,
+  );
+  let dispatched = 0;
+  const run = (scenario: string) =>
+    runCodexReview(
+      process.execPath,
+      { ...process.env, SCENARIO: scenario },
+      {
+        workspace: root,
+        onThread: () => {},
+        live: {
+          isolated: true,
+          requestId: randomUUID(),
+          onDispatch: () => {
+            dispatched++;
+          },
+          onProgress: () => {},
+        },
+      },
+      "difference only",
+      "excerpt",
+      [],
+      { model: "test", fast: false },
+      AbortSignal.timeout(5000),
+    );
+  await assert.rejects(run("unsafe"), /隔离/);
+  assert.equal(dispatched, 0);
+  assert.equal(await run("safe"), "comparison");
+  await assert.rejects(run("retry"), /中止|中断/);
+  assert.equal(dispatched, 2);
+  const calls = fs
+    .readFileSync(path.join(root, "calls"), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.ok(
+    !calls.some((c) => ["thread/resume", "thread/read"].includes(c.method)),
+  );
+  const threads = calls.filter((c) => c.method === "thread/start");
+  assert.equal(threads.length, 3);
+  for (const { params } of threads) {
+    assert.equal(params.ephemeral, true);
+    assert.deepEqual(params.dynamicTools, []);
+    assert.equal(params.approvalPolicy, "never");
+    assert.equal(params.sandbox, "read-only");
+    assert.equal(params.developerInstructions, "difference only");
+  }
+  assert.equal(calls.filter((c) => c.method === "turn/start").length, 2);
 });

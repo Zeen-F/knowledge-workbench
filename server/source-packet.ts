@@ -1,6 +1,12 @@
 import fs from "node:fs";
 import { z } from "zod";
-import { hashSchema, transferSchema } from "../shared/contracts.ts";
+import { answerDigest } from "./answer-packet.ts";
+import {
+  answerPacketSchema,
+  type AnswerPacket,
+  hashSchema,
+  transferSchema,
+} from "../shared/contracts.ts";
 import { digest, readUtf8, safePath } from "./files.ts";
 import type { Vault } from "./vault.ts";
 
@@ -16,6 +22,7 @@ export type PacketRead = {
     | "incomplete";
   reason: string;
   packet?: Packet;
+  answer?: AnswerPacket;
   image?: Buffer;
   observedHash?: string;
 };
@@ -76,6 +83,36 @@ export function readPacket(vault: Vault, transfer: string): PacketRead {
         state: "incomplete",
         reason: "清单尚不完整或 JSON 已损坏",
         observedHash,
+      };
+    }
+    if (raw?.schema === "xireader-answer/v1") {
+      const parsed = answerPacketSchema.safeParse(raw);
+      if (
+        !parsed.success ||
+        parsed.data.id !== transfer ||
+        answerDigest(parsed.data) !== parsed.data.sha256
+      )
+        return {
+          state: "conflict",
+          reason: "AI 解读清单、编号或摘要无效，未接收",
+          observedHash,
+        };
+      try {
+        const intent = JSON.parse(readUtf8(file(".request.json")));
+        if (intent?.sha256 !== parsed.data.sha256)
+          return {
+            state: "conflict",
+            reason: "AI 解读导出记录与清单不一致",
+            observedHash,
+          };
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT")
+          return fileProblem(error);
+      }
+      return {
+        state: "valid",
+        reason: "AI 解读交换包校验通过，内容待审核",
+        answer: parsed.data,
       };
     }
     if (raw?.schema !== "paperdesk-capture/v1")

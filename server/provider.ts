@@ -38,13 +38,29 @@ export async function callProvider(
   signal?: AbortSignal,
   researchProfile?: ResearchProfileSnapshot,
 ) {
+  return sendProviderRequest(
+    p,
+    organizingInstructions(researchProfile),
+    prompt,
+    images,
+    signal,
+  );
+}
+
+// A single text + image request. No tool definitions, previous response ID or history.
+export async function sendProviderRequest(
+  p: Provider,
+  system: string,
+  prompt: string,
+  images: ModelImages,
+  signal?: AbortSignal,
+) {
   validateProvider(p);
   if (!p.apiKey)
     throw new AppError("请先配置 API 密钥", 400, "PROVIDER_NOT_CONFIGURED");
   const combined = signal
     ? AbortSignal.any([signal, AbortSignal.timeout(120000)])
     : AbortSignal.timeout(120000);
-  const system = organizingInstructions(researchProfile);
   const content =
     p.protocol === "responses"
       ? [
