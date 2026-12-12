@@ -9,15 +9,16 @@
     "node": ">=24"
   },
   "scripts": {
-    "lint": "prettier --check server shared src tests scripts/clean-artifacts.mjs scripts/test-reliability-ui.mjs scripts/demo.mjs scripts/test-materials-review.mjs scripts/exchange-versions.mjs scripts/test-exchange-recovery.mjs scripts/test-answer-exchange.mjs",
+    "lint": "prettier --check server shared src tests scripts/clean-artifacts.mjs scripts/test-reliability-ui.mjs scripts/demo.mjs scripts/test-materials-review.mjs scripts/exchange-versions.mjs scripts/test-exchange-recovery.mjs scripts/test-answer-exchange.mjs scripts/benchmark-{baseline,collections,metrics}.mjs",
     "typecheck": "tsc --noEmit",
     "clean:artifacts": "node scripts/clean-artifacts.mjs",
     "demo": "node --import tsx scripts/demo.mjs",
+    "bench:baseline": "node --import tsx scripts/benchmark-baseline.mjs",
     "test:reliability-ui": "node --import tsx scripts/test-reliability-ui.mjs",
     "dev": "node --import tsx scripts/dev.mjs",
     "build": "tsc --noEmit && vite build && node scripts/build.mjs",
     "start": "electron .",
-    "test": "node --import tsx --test tests/*.test.ts",
+    "test": "node --import tsx --test tests/*.test.ts tests/benchmark-metrics.test.mjs",
     "check": "npm run lint && npm run typecheck && npm run test && npm run build",
     "test:ui": "node scripts/test-ui.mjs",
     "test:interactive-notes": "node --import tsx --test tests/interactive-attachments.test.ts && node scripts/test-interactive-notes.mjs",
