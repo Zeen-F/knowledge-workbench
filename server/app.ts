@@ -729,12 +729,7 @@ export async function startService(options: ServiceOptions) {
         taskId: taskIdSchema.optional(),
       })
       .parse(req.query);
-    res.json(
-      captures!.list(query.deleted === "true", query.taskId).map((c) => {
-        const record = captures!.reviews.bySource(c.id);
-        return record ? { ...c, reviewState: record.state } : c;
-      }),
-    );
+    res.json(captures!.list(query.deleted === "true", query.taskId));
   });
   for (const action of ["trash", "restore"] as const) {
     app.post(`/api/captures/${action}`, (req, res) => {

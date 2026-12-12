@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import {
   sourceRefSchema,
   type Capture,
+  type CollectionTask,
   type SourceRef,
 } from "../shared/contracts.ts";
 import {
@@ -32,6 +33,10 @@ import {
   fileProblem,
 } from "./source-packet.ts";
 
+// Legacy sources with no task remain in history, even when new tasks exist.
+const sourceTask =
+  "COALESCE(NULLIF(json_extract(s.ref, '$.taskId'), ''), 'history')";
+
 export class Captures {
   readonly reviews: SourceReviews;
   constructor(public vault: Vault) {
@@ -52,16 +57,45 @@ export class Captures {
       updatedAt: row.updated_at,
     };
   }
-  tasks() {
-    return (
-      this.vault.db
+  tasks(): CollectionTask[] {
+    if (process.env.KWB_LEGACY_TASK_COUNTS === "1") {
+      const rows = this.vault.db
         .prepare(
           "SELECT id FROM collection_tasks ORDER BY updated_at DESC,rowid DESC",
         )
-        .all() as any[]
-    ).map(({ id }) => ({
-      ...this.task(id),
-      count: this.list(false, id).length,
+        .all();
+      return rows.map(({ id }) => {
+        const task = this.task(String(id));
+        return {
+          ...task,
+          count: this.list().filter(
+            (item) => (item.ref.taskId || "history") === id,
+          ).length,
+        } as CollectionTask;
+      });
+    }
+    const rows = this.vault.db
+      .prepare(
+        `
+      WITH counts AS (
+        SELECT ${sourceTask} AS task_id, count(*) AS total
+        FROM sources s
+        WHERE NOT EXISTS (SELECT 1 FROM capture_trash WHERE source_id = s.id)
+        GROUP BY task_id
+      )
+      SELECT t.id, t.name, t.ended, t.created_at AS createdAt, t.updated_at AS updatedAt,
+             COALESCE(c.total, 0) AS count
+      FROM collection_tasks t LEFT JOIN counts c ON c.task_id = t.id
+      ORDER BY t.updated_at DESC, t.rowid DESC`,
+      )
+      .all();
+    return rows.map((row) => ({
+      id: String(row.id),
+      name: String(row.name),
+      ended: Boolean(row.ended),
+      createdAt: String(row.createdAt),
+      updatedAt: String(row.updatedAt),
+      count: Number(row.count),
     }));
   }
   createTask(name: string) {
@@ -539,17 +573,28 @@ export class Captures {
     }
     return { ids: unique, deleted };
   }
-  list(deleted = false, taskId?: string) {
+  list(deleted = false, taskId?: string): Capture[] {
     if (taskId) this.task(taskId);
-    return (
-      this.vault.db
-        .prepare(
-          `SELECT id FROM sources WHERE ${deleted ? "" : "NOT "}EXISTS (SELECT 1 FROM capture_trash WHERE source_id=sources.id) ORDER BY rowid DESC`,
-        )
-        .all() as any[]
-    )
-      .map((r) => this.get(r.id))
-      .filter((c) => !taskId || (c.ref.taskId || "history") === taskId);
+    const rows = this.vault.db
+      .prepare(
+        `
+      SELECT s.id, s.path, s.ref, s.text, r.state AS reviewState
+      FROM sources s
+      LEFT JOIN source_receipts r ON r.vault_id = ? AND r.source_id = s.id
+      WHERE ${deleted ? "" : "NOT "}EXISTS (SELECT 1 FROM capture_trash WHERE source_id = s.id)
+      ${taskId ? "AND " + sourceTask + " = ?" : ""}
+      ORDER BY s.rowid DESC`,
+      )
+      .all(this.reviews.key, ...(taskId ? [taskId] : []));
+    return rows.map((row) => ({
+      id: String(row.id),
+      path: String(row.path),
+      ref: JSON.parse(String(row.ref)),
+      text: String(row.text),
+      ...(row.reviewState != null
+        ? { reviewState: String(row.reviewState) }
+        : {}),
+    }));
   }
   snapshot(id: string) {
     const before = this.get(id),

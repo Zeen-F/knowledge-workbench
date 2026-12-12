@@ -235,3 +235,84 @@ test("leaving cancels an in-flight capture validation before any screenshot", as
   assert.deepEqual(await pending, { cancelled: true });
   assert.equal(calls, 0);
 });
+
+test("one aggregate matches the previous task counts, ordering, history and trash after restart", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "kwb-counts-"));
+  const dir = path.join(root, "vault"),
+    profile = path.join(root, "profile");
+  fs.mkdirSync(path.join(dir, ".obsidian"), { recursive: true });
+  let db = openDatabase(profile);
+  const previous = process.env.KWB_LEGACY_TASK_COUNTS;
+  delete process.env.KWB_LEGACY_TASK_COUNTS;
+  t.after(() => {
+    if (previous === undefined) delete process.env.KWB_LEGACY_TASK_COUNTS;
+    else process.env.KWB_LEGACY_TASK_COUNTS = previous;
+    db.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  let captures = new Captures(new Vault(dir, profile, db));
+  assert.deepEqual(captures.tasks(), []);
+  const history = captures.add({ title: "Old", text: "history" });
+  const a = captures.createTask("First"),
+    b = captures.createTask("Second");
+  const empty = captures.createTask("Empty");
+  const one = captures.add({ title: "one", text: "A", taskId: a.id });
+  const two = captures.add({ title: "two", text: "B", taskId: a.id });
+  captures.add({ title: "three", text: "C", taskId: b.id });
+  captures.setTaskEnded(b.id, true);
+  db.prepare("UPDATE collection_tasks SET updated_at=?").run(a.updatedAt);
+  function compare(expected: number[]) {
+    const spy = t.mock.method(db, "prepare");
+    const actual = captures.tasks();
+    const calls = spy.mock.calls;
+    spy.mock.restore();
+    assert.equal(calls.length, 1);
+    assert.doesNotMatch(String(calls[0].arguments[0]), /\btext\b|SELECT\s+\*/i);
+    assert.deepEqual(
+      actual.map((t) => t.id),
+      [empty.id, b.id, a.id],
+    );
+    assert.deepEqual(
+      actual.map((t) => t.count),
+      expected,
+    );
+    assert.equal(actual[1].ended, true);
+    try {
+      process.env.KWB_LEGACY_TASK_COUNTS = "1";
+      assert.deepEqual(actual, captures.tasks());
+    } finally {
+      delete process.env.KWB_LEGACY_TASK_COUNTS;
+    }
+  }
+  compare([0, 1, 2]);
+  captures.setDeleted([history.id], true);
+  captures.setDeleted([one.id, two.id], true, a.id);
+  compare([0, 1, 0]);
+  captures.setDeleted([two.id], false, a.id);
+  compare([0, 1, 1]);
+  db.close();
+  db = openDatabase(profile);
+  const vault = new Vault(dir, profile, db);
+  vault.scan();
+  captures = new Captures(vault);
+  compare([0, 1, 1]);
+  assert.deepEqual(
+    captures.list(true, "history").map((c) => c.id),
+    [history.id],
+  );
+  assert.deepEqual(
+    captures.list(false, a.id).map((c) => c.id),
+    [two.id],
+  );
+  captures.setDeleted([history.id], false);
+  captures.setDeleted([one.id], false, a.id);
+  compare([0, 1, 2]);
+  assert.deepEqual(
+    captures.list(false, "history").map((c) => c.id),
+    [history.id],
+  );
+  assert.deepEqual(
+    captures.list(false, a.id).map((c) => c.id),
+    [two.id, one.id],
+  );
+});
