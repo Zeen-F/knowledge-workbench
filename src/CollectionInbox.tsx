@@ -14,6 +14,7 @@ const activate = async (taskId: string | null) => {
     return await window.workbench!.invoke("DESKTOP", "/collection", { taskId });
 };
 export function CollectionInbox(props: Props) {
+  const [issues, setIssues] = useState<{ id: string; reason: string }[]>([]);
   const [tasks, setTasks] = useState<CollectionTask[]>([]);
   const [active, setActive] = useState<CollectionTask | null>(null);
   const [name, setName] = useState("");
@@ -45,6 +46,9 @@ export function CollectionInbox(props: Props) {
     mounted.current = true;
     currentProps.current.registerLeave(leave);
     void load().catch((e) => setError(e.message));
+    void api<{ id: string; reason: string }[]>("GET", "/paperdesk/issues")
+      .then(setIssues)
+      .catch((e) => setError(e.message));
     return () => {
       mounted.current = false;
       currentProps.current.registerLeave(null);
@@ -167,6 +171,19 @@ export function CollectionInbox(props: Props) {
           <p>
             新建一次学习收集，或继续已有任务。截图、图片和想法只进入本次选择的任务。
           </p>
+          {issues.length > 0 && (
+            <details className="paperdesk-review">
+              <summary>有 {issues.length} 份 XiReader 材料尚未接收</summary>
+              {issues.map((item) => (
+                <p key={item.id}>
+                  {item.reason}
+                  <br />
+                  <code>{item.id}</code>
+                </p>
+              ))}
+              <p>请保留原包，等待同步或恢复正确文件后刷新知识库。</p>
+            </details>
+          )}
           <label>
             任务名称
             <input

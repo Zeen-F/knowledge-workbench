@@ -3,7 +3,6 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
   sourceRefSchema,
-  transferSchema,
   type Capture,
   type SourceRef,
 } from "../shared/contracts.ts";
@@ -23,8 +22,19 @@ import {
 import { formatMarkdown } from "./markdown.ts";
 import type { Vault } from "./vault.ts";
 
+import { SourceReviews } from "./source-review.ts";
+import {
+  evidenceMarkdown,
+  exportsPath,
+  readPacket,
+  fileProblem,
+} from "./source-packet.ts";
+
 export class Captures {
-  constructor(public vault: Vault) {}
+  readonly reviews: SourceReviews;
+  constructor(public vault: Vault) {
+    this.reviews = new SourceReviews(vault);
+  }
   task(id: string) {
     if (id === "history")
       return { id, name: "未分类 / 历史收集", ended: false };
@@ -454,7 +464,12 @@ export class Captures {
       this.vault.index(relative);
       return this.get(id);
     }
-    const body = `# ${title}\n\n${ref.assetPath ? `![[${ref.assetPath}]]\n\n` : ""}${ref.paperdesk ? `## 来源\n\n${ref.paperdesk.title} · PDF 第 ${ref.paperdesk.page} 页\n\n${ref.paperdesk.quote ? "> " + ref.paperdesk.quote.replaceAll("\n", "\n> ") + "\n\n" : ""}` : ""}## 我当时的想法\n\n${text}\n`;
+    const evidence = ref.paperdesk
+      ? evidenceMarkdown(ref.paperdesk, ref.assetPath)
+      : ref.assetPath
+        ? "![[" + ref.assetPath + "]]\n\n"
+        : "";
+    const body = `# ${title}\n\n${evidence}## 我当时的想法\n\n${text}\n`;
     atomicWrite(
       this.vault.absolute(relative),
       formatMarkdown(
@@ -534,8 +549,11 @@ export class Captures {
     const before = this.get(id),
       note = this.vault.index(before.path),
       current = this.get(id);
-    if ((note.metadata.kb_source as any)?.id !== id)
+    if ((note.metadata.kb_source as any)?.id !== id) {
+      if (before.ref.transferId || this.reviews.bySource(id))
+        this.reviews.inspect(id);
       throw new AppError("材料身份已变化，请重新选择", 409);
+    }
     return { ...current, version: note.hash };
   }
   image(ref: SourceRef) {
@@ -550,74 +568,127 @@ export class Captures {
       );
     return bytes;
   }
-  importPaperdesk() {
-    const row = this.vault.db
-      .prepare("SELECT value FROM settings WHERE key='paperdesk'")
-      .get() as any;
-    const subdir = row
-        ? JSON.parse(row.value).subdir || "Paperdesk"
-        : "Paperdesk",
-      base = `${subdir}/Exports`;
-    // The existing Paperdesk exchange remains in the parent vault; only its
-    // validated export packages are read here. Imported content stays in scope.
-    const root = safePath(this.vault.root, base);
-    if (!fs.existsSync(root)) return { imported: 0, pending: [] as string[] };
+  private signatures = new Map<string, string>();
+  private packetSignature(id: string) {
+    // Only the background timer may skip unchanged files. Explicit refresh,
+    // review and every AI handoff always read the bytes again.
+    try {
+      const base = exportsPath(this.vault) + "/" + id + "/";
+      const files = ["manifest.json", ".request.json", "selection.png"].map(
+        (name) => safePath(this.vault.root, base + name),
+      );
+      const owner = this.reviews.owner(id);
+      if (owner) {
+        const item = this.get(owner);
+        files.push(this.vault.absolute(item.path));
+        if (item.ref.assetPath)
+          files.push(this.vault.absolute(item.ref.assetPath));
+      }
+      return files
+        .map((file) => {
+          const stat = fs.statSync(file, {
+            bigint: true,
+            throwIfNoEntry: false,
+          });
+          return stat
+            ? [
+                file,
+                stat.dev,
+                stat.ino,
+                stat.size,
+                stat.mtimeNs,
+                stat.ctimeNs,
+              ].join(":")
+            : "-";
+        })
+        .join("|");
+    } catch {
+      return undefined;
+    }
+  }
+  issues: { id: string; state: string; reason: string }[] = [];
+  importPaperdesk(background = false) {
     let imported = 0;
-    const pending: string[] = [];
-    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
-      if (
-        !entry.isDirectory() ||
-        entry.isSymbolicLink() ||
-        entry.name.startsWith(".")
-      )
-        continue;
-      try {
-        const manifestPath = safePath(
-          this.vault.root,
-          `${base}/${entry.name}/manifest.json`,
-        );
-        if (!fs.existsSync(manifestPath)) {
-          pending.push(entry.name);
-          continue;
-        }
-        const manifest = transferSchema.parse(
-          JSON.parse(readUtf8(manifestPath)),
-        );
-        if (manifest.id !== entry.name)
-          throw new Error("交换包标识与目录不一致");
+    const pending: string[] = [],
+      issues: { id: string; state: string; reason: string }[] = [];
+    const addIssue = (id: string, state: string, reason: string) => {
+      pending.push(id);
+      issues.push({ id, state, reason });
+    };
+    const transfers = new Set<string>();
+    try {
+      const root = safePath(this.vault.root, exportsPath(this.vault));
+      for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
         if (
-          this.vault.db
-            .prepare("SELECT id FROM sources WHERE transfer_id=?")
-            .get(manifest.id)
+          entry.isDirectory() &&
+          !entry.isSymbolicLink() &&
+          !entry.name.startsWith(".")
         )
+          transfers.add(entry.name);
+      }
+    } catch (error) {
+      const problem = fileProblem(error);
+      if (problem.state !== "missing")
+        addIssue("Exports", problem.state, problem.reason);
+    }
+    // Continue to check known identities if the package disappears, including
+    // legacy rows for which no durable receipt has yet been captured.
+    for (const row of this.vault.db
+      .prepare(
+        "SELECT transfer_id FROM sources WHERE transfer_id IS NOT NULL UNION SELECT transfer_id FROM source_receipts WHERE vault_id=? AND source_id IS NOT NULL",
+      )
+      .all(this.reviews.key))
+      transfers.add(String(row.transfer_id));
+    for (const id of transfers) {
+      const signature = this.packetSignature(id);
+      if (background && signature && this.signatures.get(id) === signature) {
+        const previous = this.issues.find((item) => item.id === id);
+        if (previous) addIssue(id, previous.state, previous.reason);
+        continue;
+      }
+      this.signatures.delete(id);
+      const read = readPacket(this.vault, id);
+      try {
+        const existing = this.reviews.owner(id);
+        const packet = read.packet;
+        if (existing) {
+          const info = this.reviews.inspect(existing, read);
+          if (!["valid", "reviewed", "legacy"].includes(info.status))
+            addIssue(id, info.status, info.reason);
+          else if (signature) this.signatures.set(id, signature);
           continue;
-        let image: string | undefined;
-        if (manifest.image) {
-          const file = safePath(
-              this.vault.root,
-              `${base}/${entry.name}/${manifest.image.file}`,
-            ),
-            bytes = fs.readFileSync(file);
-          if (digest(bytes) !== manifest.image.sha256)
-            throw new Error("附件尚未完整同步");
-          image = bytes.toString("base64");
         }
-        this.add({
-          title: manifest.source.title + ` · 第 ${manifest.source.page} 页`,
-          text: manifest.comment,
-          image,
+        if (!packet || (read.state !== "valid" && read.state !== "legacy")) {
+          this.reviews.receiveFailure(id, read);
+          addIssue(id, read.state, read.reason);
+          continue;
+        }
+        this.reviews.reserve(packet);
+        const capture = this.add({
+          title: packet.source.title + " · 第 " + packet.source.page + " 页",
+          text: packet.comment,
+          image: read.image?.toString("base64"),
           ref: {
             kind: "paperdesk",
-            capturedAt: manifest.createdAt,
-            paperdesk: manifest.source,
-            transferId: manifest.id,
+            capturedAt: packet.createdAt,
+            paperdesk: packet.source,
+            transferId: id,
           },
         });
+        const info = this.reviews.inspect(capture.id, read);
+        if (info.status === "conflict") addIssue(id, info.status, info.reason);
         imported++;
-      } catch {
-        pending.push(entry.name);
+      } catch (error) {
+        addIssue(
+          id,
+          "unreadable",
+          error instanceof AppError
+            ? error.message
+            : "材料读取或接收失败，请检查原包和笔记",
+        );
       }
     }
-    return { imported, pending };
+    this.issues = issues;
+    return { imported, pending, issues };
   }
 }

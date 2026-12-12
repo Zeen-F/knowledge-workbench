@@ -1,4 +1,7 @@
 import fs from "node:fs";
+import { isDeepStrictEqual } from "node:util";
+import { SourceReviews } from "./source-review.ts";
+import { SourceUse, changedPreview } from "./source-use.ts";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { LocalAiEngine } from "../shared/contracts.ts";
@@ -399,6 +402,8 @@ export class NoteChatService {
       };
     }
 
+    const checks = new SourceUse(new SourceReviews(this.vault));
+    checks.note(note);
     const trimmedNote = trimWithFlag(body, MAX_NOTE_CHARS);
     if (trimmedNote.truncated) {
       limitations.push(
@@ -454,11 +459,13 @@ export class NoteChatService {
             this.vault,
             refPath,
           );
+          checks.note(refNote);
           const cap = Math.min(MAX_REF_CHARS, remainingBudget);
           const trimmedRef = trimWithFlag(refBody, cap);
           remainingBudget -= trimmedRef.text.length;
           references.push({
             path: refNote.path,
+            hash: refNote.hash,
             title: refNote.title,
             chars: trimmedRef.text.length,
             ...(trimmedRef.truncated ? { truncated: true } : {}),
@@ -468,7 +475,12 @@ export class NoteChatService {
             title: refNote.title,
             content: trimmedRef.text,
           });
-        } catch {
+        } catch (error) {
+          if (
+            error instanceof AppError &&
+            ["SOURCE_REVIEW_REQUIRED", "PREVIEW_CHANGED"].includes(error.code)
+          )
+            throw error;
           limitations.push(`参考笔记 ${refPath} 当前无法读取，已跳过。`);
         }
       }
@@ -478,11 +490,19 @@ export class NoteChatService {
     const collectedImages = includeImages
       ? collectNoteImages(this.vault, note.path, body)
       : { images: [], payloads: [], issues: [] };
+    for (const image of collectedImages.images)
+      if (
+        image.path !==
+        (note.metadata.kb_source as { assetPath?: string } | undefined)
+          ?.assetPath
+      )
+        checks.image(image.path);
     limitations.push(...collectedImages.issues);
 
     return {
       snapshot: {
         included: true,
+        sourceChecks: checks.checks,
         notePath: note.path,
         noteTitle: note.title,
         noteHash: note.hash,
@@ -601,28 +621,54 @@ export class NoteChatService {
       );
     }
 
-    let built: BuiltContext;
+    let previous: BuiltContext | undefined;
     if (input.previewId) {
       this.prunePreviews();
-      const stored = this.previews.get(input.previewId);
-      if (!stored || stored.built.snapshot.notePath !== session.notePath) {
+      previous = this.previews.get(input.previewId)?.built;
+      this.previews.delete(input.previewId);
+      if (!previous || previous.snapshot.notePath !== session.notePath)
         throw new AppError(
-          "上下文预览已过期或笔记已切换，请重新发送。",
+          "上下文预览已过期或笔记已切换，请重新预览。",
           409,
           "PREVIEW_EXPIRED",
         );
+    }
+    const built = this.buildContext({
+      notePath: session.notePath,
+      includeNote: input.includeNote,
+      includeImages: input.includeImages,
+      includeReferences: input.includeReferences,
+      referencePaths: input.referencePaths,
+      selection: input.selection,
+    });
+    if (previous && !isDeepStrictEqual(previous, built)) changedPreview();
+    if (!previous && Object.keys(built.snapshot.sourceChecks || {}).length)
+      throw new AppError(
+        "此对话包含 XiReader 材料，请先预览上下文再发送",
+        409,
+        "PREVIEW_REQUIRED",
+      );
+    // A continued model thread can reuse context even if this turn omits the note.
+    const reviews = new SourceReviews(this.vault);
+    const history = new SourceUse(reviews);
+    for (const prior of session.turns) {
+      const snapshot = prior.snapshot;
+      if (!snapshot.included) continue;
+      if (snapshot.sourceChecks) history.verifyHistory(snapshot.sourceChecks);
+      else {
+        const legacy = new SourceUse(reviews);
+        for (const file of [
+          snapshot.notePath,
+          ...snapshot.references.map((ref) => ref.path),
+        ])
+          legacy.note(this.vault.read(file));
+        if (Object.keys(legacy.checks).length)
+          throw new AppError(
+            "旧对话包含未记录版本的来源，请核对后新建对话",
+            409,
+            "PREVIEW_CHANGED",
+          );
       }
-      built = stored.built;
-      this.previews.delete(input.previewId);
-    } else {
-      built = this.buildContext({
-        notePath: session.notePath,
-        includeNote: input.includeNote,
-        includeImages: input.includeImages,
-        includeReferences: input.includeReferences,
-        referencePaths: input.referencePaths,
-        selection: input.selection,
-      });
     }
 
     const now = new Date().toISOString();

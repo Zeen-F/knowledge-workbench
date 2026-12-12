@@ -916,7 +916,12 @@ export function Inbox({
                   <button onClick={() => onOpen(c.path)}>{c.ref.title}</button>
                 </h3>
                 {c.ref.paperdesk && (
-                  <span>PDF 第 {c.ref.paperdesk.page} 页</span>
+                  <span>
+                    PDF 第 {c.ref.paperdesk.page} 页
+                    {c.reviewState &&
+                      !["valid", "reviewed"].includes(c.reviewState) &&
+                      " · 待核对"}
+                  </span>
                 )}
               </div>
             </article>

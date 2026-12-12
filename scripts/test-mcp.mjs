@@ -1,6 +1,8 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import fs from "node:fs";
+import { createServer } from "node:http";
+import { once } from "node:events";
 import path from "node:path";
 import os from "node:os";
 import assert from "node:assert/strict";
@@ -151,6 +153,58 @@ try {
   };
   assert.equal((await call("workbench_status")).service, "knowledge-workbench");
   assert.equal((await call("workbench_open")).url, service.baseUrl);
+  const runtimeFile = path.join(root, "runtime.json");
+  const runtime = fs.readFileSync(runtimeFile, "utf8");
+  let unsafeRequests = 0;
+  const legacy = createServer((req, res) => {
+    if (req.url !== "/api/status") unsafeRequests++;
+    res.setHeader("Content-Type", "application/json");
+    res.end(
+      JSON.stringify({
+        service: "knowledge-workbench",
+        apiVersion: 1,
+        vault: { id: service.vaultId },
+      }),
+    );
+  });
+  legacy.listen(0, "127.0.0.1");
+  await once(legacy, "listening");
+  try {
+    fs.writeFileSync(
+      runtimeFile,
+      JSON.stringify({
+        ...JSON.parse(runtime),
+        baseUrl: `http://127.0.0.1:${legacy.address().port}`,
+      }),
+    );
+    for (const [name, args] of [
+      ["workbench_list_batches", {}],
+      ["workbench_read_batch", { batchId: job.id }],
+      [
+        "workbench_submit_draft",
+        {
+          batchId: job.id,
+          requestId: "must-not-send",
+          inputHash: job.snapshot.inputHash,
+          proposal: {
+            title: "test",
+            action: "create",
+            markdown: "draft",
+            sourceIds: [capture.id],
+          },
+        },
+      ],
+    ]) {
+      const denied = await client.callTool({ name, arguments: args });
+      assert.equal(denied.isError, true);
+      assert.match(denied.content[0].text, /来源复核/);
+    }
+    assert.equal(unsafeRequests, 0);
+  } finally {
+    fs.writeFileSync(runtimeFile, runtime);
+    legacy.closeAllConnections();
+    await new Promise((resolve) => legacy.close(resolve));
+  }
   assert.equal((await call("workbench_list_batches")).items[0].id, job.id);
   const batch = await call("workbench_read_batch", { batchId: job.id });
   assert.equal(batch.inputHash, job.snapshot.inputHash);

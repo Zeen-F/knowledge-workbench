@@ -735,7 +735,26 @@ export class Vault {
           .prepare("INSERT OR IGNORE INTO relations VALUES(?,?,?)")
           .run(relative, String(target), key);
     if (n.metadata.kb_source) {
-      const ref = sourceRefSchema.parse(n.metadata.kb_source);
+      const parsedRef = sourceRefSchema.safeParse(n.metadata.kb_source);
+      // Invalid, edited metadata must not erase the prior index binding or
+      // prevent a user from saving a repair to the Markdown.
+      if (!parsedRef.success) return n;
+      const ref = parsedRef.data;
+      const owner =
+        ref.transferId &&
+        this.db
+          .prepare("SELECT id FROM sources WHERE transfer_id=? AND id<>?")
+          .get(ref.transferId, ref.id);
+      if (owner) return n;
+      const existing = this.db
+        .prepare("SELECT path,transfer_id FROM sources WHERE id=?")
+        .get(ref.id);
+      if (
+        existing?.transfer_id &&
+        existing.path !== relative &&
+        fs.existsSync(this.absolute(String(existing.path)))
+      )
+        return n;
       this.db
         .prepare(
           "INSERT INTO sources(id,path,ref,text,transfer_id) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET path=excluded.path,ref=excluded.ref,text=excluded.text",

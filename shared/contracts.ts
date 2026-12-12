@@ -161,6 +161,7 @@ export type CollectionTask = {
   count: number;
 };
 export type Capture = {
+  reviewState?: string;
   id: string;
   path: string;
   ref: SourceRef;
@@ -245,6 +246,7 @@ export type BatchSnapshot = {
   codexOptions?: CodexOptions;
   instruction: string;
   sources: Capture[];
+  sourceChecks?: Record<string, string>;
   references: NoteReference[];
   noteRevision?: NoteReference & {
     noteType: "concept" | "learning-log";
@@ -431,6 +433,7 @@ export const transferSchema = z.object({
   id: z.string().uuid(),
   createdAt: z.iso.datetime(),
   source: paperdeskRefSchema,
+  requestHash: hashSchema.optional(),
   comment: z.string().max(20000).default(""),
   image: z
     .object({

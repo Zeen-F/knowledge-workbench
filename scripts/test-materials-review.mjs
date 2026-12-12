@@ -3,6 +3,7 @@ import { chromium, expect } from "@playwright/test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { packageFile } from "../tests/synthetic-packet.ts";
 import { startService } from "../server/app.ts";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "kwb-materials-review-"));
@@ -21,31 +22,34 @@ try {
     title: "噪声推导",
     text: "MOS noise [external](https://example.com)",
   });
-  const second = service.captures.add({
-    title: "文献标注",
-    text: "原文条件",
-    ref: {
-      kind: "paperdesk",
-      paperdesk: {
-        documentId: crypto.randomUUID(),
-        title: "Synthetic analog paper",
-        pdfSha256: "a".repeat(64),
-        page: 17,
-        rects: [],
-        quote: "Input noise",
-      },
-    },
+  const { packet } = packageFile(vaultDir, {
+    title: "Synthetic analog paper",
+    page: 17,
+    quote: "Input noise",
+    comment: "原文条件",
   });
+  service.captures.importPaperdesk();
+  const second = service.captures
+    .list()
+    .find((c) => c.ref.transferId === packet.id);
   const reference = service.vault.create(
     "参考笔记",
     "concept",
     "FROZEN_REFERENCE_SENTINEL",
+  );
+  const preview = service.processing.preview(
+    [second.id, first.id],
+    [reference.path],
+    "codex",
+    "",
   );
   const job = service.processing.create(
     [second.id, first.id],
     [reference.path],
     "codex",
     "",
+    undefined,
+    preview.previewHash,
   );
   service.processing.submit(
     job.id,
@@ -88,7 +92,7 @@ try {
     .first()
     .click();
   await page.getByRole("button", { name: /^未分类 \/ 历史收集 ·/ }).click();
-  await page.getByLabel("选择 文献标注", { exact: true }).check();
+  await page.getByLabel("选择 " + second.ref.title, { exact: true }).check();
   await page.getByLabel("搜索材料", { exact: true }).fill("MOS");
   await expect(page.locator(".capture-card")).toHaveCount(1);
   await expect(page.getByRole("button", { name: "整理所选 1" })).toBeEnabled();
@@ -112,14 +116,14 @@ try {
   await expect(
     page
       .locator(".capture-card")
-      .filter({ hasText: "文献标注" })
+      .filter({ hasText: second.ref.title })
       .locator(".capture-select b"),
   ).toHaveText("1");
   await page.getByLabel("材料类型").selectOption("paperdesk");
   await page.getByRole("button", { name: "只看已选 2", exact: true }).click();
   await expect(page.locator(".capture-card")).toHaveCount(1);
   await page
-    .getByRole("button", { name: "预览 文献标注", exact: true })
+    .getByRole("button", { name: "预览 " + second.ref.title, exact: true })
     .click();
   await expect(
     page.getByRole("dialog").locator(".material-provenance"),
@@ -163,7 +167,7 @@ try {
   ).toContainText("title: 参考笔记");
   await referenceDetails.locator(".snapshot-metadata > summary").click();
 
-  await page.getByText(/^\d+\. 文献标注$/).click();
+  await page.getByText(/^\d+\. Synthetic analog paper · 第 17 页$/).click();
   await page.getByText(/^\d+\. 噪声推导$/).click();
   await page.locator(".source-review").evaluate((element) => {
     element.scrollTop = 0;

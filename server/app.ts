@@ -662,7 +662,12 @@ export async function startService(options: ServiceOptions) {
         taskId: taskIdSchema.optional(),
       })
       .parse(req.query);
-    res.json(captures!.list(query.deleted === "true", query.taskId));
+    res.json(
+      captures!.list(query.deleted === "true", query.taskId).map((c) => {
+        const record = captures!.reviews.bySource(c.id);
+        return record ? { ...c, reviewState: record.state } : c;
+      }),
+    );
   });
   for (const action of ["trash", "restore"] as const) {
     app.post(`/api/captures/${action}`, (req, res) => {
@@ -777,6 +782,7 @@ export async function startService(options: ServiceOptions) {
   app.post("/api/jobs/:id/share", (req, res) => {
     const j = processing!.get(String(req.params.id));
     if (j.executor !== "codex") throw new AppError("此任务使用 API");
+    processing!.assertSources(j.snapshot);
     db!
       .prepare("UPDATE jobs SET state='shared',error=NULL WHERE id=?")
       .run(j.id);
@@ -1031,14 +1037,46 @@ export async function startService(options: ServiceOptions) {
       ),
     ),
   );
+  app.get("/api/paperdesk/issues", (_req, res) =>
+    res.json(
+      captures!.issues.filter((item) => !captures!.reviews.owner(item.id)),
+    ),
+  );
+  const reviewRequest = z.object({ sourceId: z.string().uuid() });
+  app.get("/api/paperdesk/review", (req, res) => {
+    res.json(
+      captures!.reviews.details(reviewRequest.parse(req.query).sourceId),
+    );
+  });
+  app.post("/api/paperdesk/review/open", async (req, res) => {
+    res.json(
+      await captures!.reviews.begin(
+        reviewRequest.parse(req.body).sourceId,
+        paperdesk!,
+      ),
+    );
+  });
+  app.post("/api/paperdesk/review/confirm", async (req, res) => {
+    const { sourceId, ticket } = reviewRequest
+      .extend({ ticket: z.string().uuid(), confirmed: z.literal(true) })
+      .strict()
+      .parse(req.body);
+    res.json(await captures!.reviews.confirm(sourceId, ticket, paperdesk!));
+  });
   app.get("/api/paperdesk/source", async (req, res) => {
     const b = z
       .object({
         sourceId: z.string().uuid(),
       })
       .parse(req.query);
+    const source = captures!.snapshot(b.sourceId);
+    if (source.ref.transferId || captures!.reviews.bySource(source.id)) {
+      const info = captures!.reviews.inspect(source.id);
+      if (!["valid", "reviewed"].includes(info.status))
+        throw new AppError(info.reason, 409, "SOURCE_REVIEW_REQUIRED");
+    }
     res.json({
-      url: await paperdesk!.sourceUrl(captures!.snapshot(b.sourceId).ref),
+      url: await paperdesk!.sourceUrl(source.ref),
     });
   });
   app.get("/api/mcp/batches", (_req, res) =>
@@ -1049,6 +1087,14 @@ export async function startService(options: ServiceOptions) {
           (j) =>
             j.executor === "codex" && ["shared", "review"].includes(j.state),
         )
+        .filter((j) => {
+          try {
+            processing!.assertSources(j.snapshot);
+            return true;
+          } catch {
+            return false;
+          }
+        })
         .map((j) => ({
           id: j.id,
           createdAt: j.createdAt,
@@ -1062,6 +1108,7 @@ export async function startService(options: ServiceOptions) {
     const job = processing!.get(id);
     if (job.executor !== "codex" || !["shared", "review"].includes(job.state))
       throw new AppError("这批材料尚未共享或已撤回", 403);
+    processing!.assertSources(job.snapshot);
     return job;
   };
   app.get("/api/mcp/batches/:id", (req, res) =>
@@ -1147,7 +1194,7 @@ export async function startService(options: ServiceOptions) {
     ? setInterval(() => {
         try {
           vault.scan({ incremental: true });
-          captures!.importPaperdesk();
+          captures!.importPaperdesk(true);
         } catch {}
       }, 5000)
     : null;

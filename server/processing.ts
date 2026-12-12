@@ -41,6 +41,7 @@ import {
   prepareChildNotes,
   validateChildNotes,
 } from "./child-note-drafts.ts";
+import { SourceUse, changedPreview } from "./source-use.ts";
 import type { Captures } from "./capture.ts";
 import {
   GENERAL_PROFILE,
@@ -74,6 +75,7 @@ function revisionComments(markdown: string, comments?: CodexRevisionComment[]) {
   });
 }
 
+const localCheckpoint = Symbol("local checkpoint");
 export class Processing {
   running = new Map<string, AbortController>();
   accepting = new Set<string>();
@@ -86,6 +88,26 @@ export class Processing {
     public callLocalAntigravity?: typeof callCodexCli,
     private readonly readAntigravityDefaults?: () => CodexOptions | undefined,
   ) {}
+  assertSources(snapshot: BatchSnapshot) {
+    const use = new SourceUse(this.captures.reviews);
+    use.batch(snapshot);
+    if (snapshot.codexFollowUp) {
+      const { base, proposalId } = snapshot.codexFollowUp;
+      use.draft(
+        base.markdown,
+        base.targetPath || this.getProposal(proposalId).path,
+      );
+    }
+  }
+  private checkedPreview(
+    data: Omit<BatchPreview, "previewHash">,
+  ): BatchPreview {
+    const checked = {
+      ...data,
+      ...new SourceUse(this.captures.reviews).batch(data, true),
+    };
+    return { ...checked, previewHash: digest(JSON.stringify(checked)) };
+  }
   private isLocalCli(executor: BatchExecutor): executor is LocalAiEngine {
     return executor === "codex-cli" || executor === "antigravity-cli";
   }
@@ -132,9 +154,6 @@ export class Processing {
         throw new AppError("材料已从收集箱删除，请先恢复后再整理", 409);
       return this.captures.snapshot(id);
     });
-    // Preview and final confirmation must refer to the actual immutable asset.
-    for (const source of sources)
-      if (source.ref.assetPath) this.captures.image(source.ref);
     const maxBatchText = executor === "api" ? 500000 : 1500000;
     if (sources.reduce((sum, s) => sum + s.text.length, 0) > maxBatchText)
       throw new AppError("材料文字过多，请分成较小的批次");
@@ -159,7 +178,11 @@ export class Processing {
       references,
       ...(researchProfile ? { researchProfile } : {}),
     };
-    return { ...data, previewHash: digest(JSON.stringify(data)) };
+    const preview = this.checkedPreview(data);
+    for (const source of sources)
+      if (source.ref.assetPath && !source.ref.transferId)
+        this.captures.image(source.ref);
+    return preview;
   }
   create(
     sourceIds: string[],
@@ -238,7 +261,7 @@ export class Processing {
     const researchProfile = input.researchProfile
       ? snapshotResearchProfile(input.researchProfile)
       : undefined;
-    const data = {
+    const data: Omit<BatchPreview, "previewHash"> = {
       executor,
       ...(codexOptions ? { codexOptions } : {}),
       ...(researchProfile ? { researchProfile } : {}),
@@ -254,7 +277,7 @@ export class Processing {
             : ("concept" as const),
       },
     };
-    return { ...data, previewHash: digest(JSON.stringify(data)) };
+    return this.checkedPreview(data);
   }
   createNoteOptimization(
     input: NoteOptimizationInput,
@@ -289,6 +312,11 @@ export class Processing {
   ) {
     const proposal = this.getProposal(proposalId);
     const job = this.get(proposal.jobId);
+    this.assertSources(job.snapshot);
+    new SourceUse(this.captures.reviews).draft(
+      proposal.markdown,
+      proposal.targetPath || proposal.path,
+    );
     const targetExecutor: LocalAiEngine =
       review?.executor ??
       (job.executor === "antigravity-cli" ? "antigravity-cli" : "codex-cli");
@@ -419,6 +447,8 @@ export class Processing {
     id: string,
     selection?: unknown,
   ) {
+    if (data.sourceChecks && !data.codexFollowUp && !expectedPreviewHash)
+      changedPreview();
     if (
       expectedPreviewHash !== undefined &&
       expectedPreviewHash !== previewHash
@@ -607,6 +637,14 @@ export class Processing {
     if (this.isLocalCli(job.executor)) this.localRunner(job.executor);
     if (this.running.has(id)) return this.get(id);
     if (["completed", "review"].includes(job.state)) return job;
+    // A saved model response may still be recovered locally. The dispatch
+    // guard below also covers regeneration after a corrupt checkpoint.
+    const response = path.join(this.vault.dataDir, "responses", id);
+    if (
+      !fs.existsSync(response + ".json") &&
+      !fs.existsSync(response + ".commit.json")
+    )
+      this.assertSources(job.snapshot);
     const followUp = job.snapshot.codexFollowUp;
     if (followUp && followUp.mode !== "chat") {
       const draft = this.getProposal(followUp.proposalId);
@@ -648,6 +686,7 @@ export class Processing {
       const followUp = job.snapshot.codexFollowUp;
       const generate = async (prompt: string, images: ModelImages = []) => {
         controller.signal.throwIfAborted();
+        this.assertSources(job.snapshot);
         if (this.isLocalCli(job.executor)) {
           const executor = job.executor;
           return this.localRunner(executor)(
@@ -705,6 +744,7 @@ export class Processing {
           );
         }
         provider ||= await this.getProvider();
+        this.assertSources(job.snapshot);
         return callProvider(
           provider,
           prompt,
@@ -977,6 +1017,7 @@ export class Processing {
           `${job.id}:${job.executor}:${index}`,
           checkpoint.drafts[index],
           job.snapshot.inputHash,
+          localCheckpoint,
         );
         checkpoint.committed[index] = p.id;
         atomicWrite(commitFile, JSON.stringify(checkpoint));
@@ -1056,8 +1097,15 @@ export class Processing {
     }
     return proposal;
   }
-  submit(jobId: string, requestId: string, input: unknown, inputHash: string) {
+  submit(
+    jobId: string,
+    requestId: string,
+    input: unknown,
+    inputHash: string,
+    checkpoint?: typeof localCheckpoint,
+  ) {
     const job = this.get(jobId);
+    if (checkpoint !== localCheckpoint) this.assertSources(job.snapshot);
     if (job.snapshot.inputHash !== inputHash)
       throw new AppError("批次快照版本不匹配", 409);
     if (!["shared", "running", "review", "failed"].includes(job.state))
@@ -1078,6 +1126,11 @@ export class Processing {
     const hex = digest(jobId + ":" + requestId),
       id = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`,
       relative = `${this.vault.managed}/Drafts/${slug(proposal.title)}--${id.slice(0, 8)}.md`;
+    if (checkpoint !== localCheckpoint)
+      new SourceUse(this.captures.reviews).draft(
+        proposal.markdown,
+        proposal.targetPath || relative,
+      );
     const submissionFile = path.join(
       this.vault.dataDir,
       "submissions",
@@ -1407,6 +1460,11 @@ export class Processing {
       );
     let edited = parseMarkdown(markdown);
     const batch = this.get(p.jobId).snapshot;
+    this.assertSources(batch);
+    new SourceUse(this.captures.reviews).draft(
+      markdown,
+      p.targetPath || p.path,
+    );
     const revision = batch.noteRevision;
     if (
       revision &&

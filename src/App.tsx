@@ -87,6 +87,7 @@ import {
   nativeAction,
 } from "./client";
 import { Editor, type ChildNoteAnchor, type EditorHandle } from "./Editor";
+import { SourceReview } from "./SourceReview";
 import { CollectionInbox } from "./CollectionInbox";
 import { Diff, Modal, Review, Settings } from "./Panels";
 import { assetUrl, resolvePath } from "./markdown";
@@ -1508,7 +1509,7 @@ export default function App() {
                   const pending = result.imports?.pending?.length || 0;
                   notify(
                     pending
-                      ? `已重新读取知识库；${pending} 份纸间材料等待清单或原图完整同步`
+                      ? `${pending} 份 XiReader 材料需要处理，${result.imports.issues?.[0]?.reason || "请核对原包和附件"}`
                       : "已重新读取知识库",
                     pending > 0,
                   );
@@ -2028,6 +2029,14 @@ export default function App() {
                         {(t.note.metadata.kb_source as any).paperdesk.page} 页
                         ↗
                       </button>
+                    )}
+                    {Boolean((t.note.metadata.kb_source as any)?.paperdesk) && (
+                      <SourceReview
+                        key={t.note.id}
+                        id={t.note.id}
+                        hash={t.hash}
+                        dirty={t.dirty}
+                      />
                     )}
                   </div>
                   {t.status === "conflict" && (
