@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { packageFile } from "./synthetic-packet.ts";
 import { openDatabase } from "../server/database.ts";
 import { Vault } from "../server/vault.ts";
 import { Captures } from "../server/capture.ts";
@@ -316,6 +317,157 @@ test("summary and orphan draft survive crash after file creation, without anothe
     2,
   );
 });
+for (const published of [false, true]) {
+  test(`a source conflict allows local recovery only after interruption ${published ? "after" : "before"} publishing draft two`, async (t) => {
+    const f = fixture(t);
+    const pkg = packageFile(f.vault.root, { image: true });
+    assert.equal(f.captures.importPaperdesk().imported, 1);
+    const [source] = f.captures.list();
+    const queue = () =>
+      f.processing.create(
+        [source.id],
+        [],
+        "api",
+        "",
+        undefined,
+        f.processing.preview([source.id], [], "api", "").previewHash,
+      );
+    const job = queue(),
+      unsent = queue(),
+      invalid = queue();
+    const snapshot = () =>
+      f.vault.db.prepare("SELECT snapshot FROM jobs WHERE id=?").get(job.id)
+        ?.snapshot;
+    const frozen = snapshot();
+    const drafts = [1, 2].map((n) => ({
+      title: "Draft " + n,
+      action: "create",
+      sourceIds: [source.id],
+      markdown: "Result " + n,
+    }));
+    let calls = 0;
+    t.mock.method(globalThis, "fetch", async () => {
+      calls++;
+      return Response.json({
+        output_text:
+          calls === 1 ? "Synthetic extraction" : JSON.stringify({ drafts }),
+      });
+    });
+    const run = async (id: string) => {
+      await f.processing.run(id);
+      while (f.processing.running.has(id))
+        await new Promise((r) => setTimeout(r, 5));
+      return f.processing.get(id);
+    };
+    const link = fs.linkSync.bind(fs);
+    const writes: string[] = [];
+    let interrupted = false;
+    if (!published) {
+      const write = fs.writeFileSync.bind(fs);
+      t.mock.method(
+        fs,
+        "writeFileSync",
+        (...args: Parameters<typeof fs.writeFileSync>) => {
+          const [file, data] = args;
+          if (
+            !interrupted &&
+            typeof file === "number" &&
+            typeof data === "string" &&
+            data.startsWith("---\n") &&
+            data.endsWith("Result 2")
+          ) {
+            interrupted = true;
+            fs.writeSync(file, data.slice(0, Math.floor(data.length / 2)));
+            throw Error("Interrupted temporary draft write");
+          }
+          write(...args);
+        },
+      );
+    }
+    t.mock.method(fs, "linkSync", (from: fs.PathLike, to: fs.PathLike) => {
+      if (published && !interrupted && String(to).includes("Draft 2--")) {
+        interrupted = true;
+        link(from, to);
+        throw Error("Interrupted second draft");
+      }
+      writes.push(path.basename(String(to)));
+      link(from, to);
+    });
+    assert.equal((await run(job.id)).state, "failed");
+    assert.equal(interrupted, true);
+    assert.equal(calls, 2);
+    assert.equal(f.processing.proposals().length, 1);
+    const first = f.processing.proposals()[0];
+    if (!published) f.processing.cancel(job.id);
+    // An explicit decision about the only visible draft must not finish the batch.
+    const accepted = await f.processing.accept(
+      first.id,
+      first.markdown,
+      async (p, c, h) => f.vault.save(p, c, h),
+    );
+    assert.equal(
+      f.processing.get(job.id).state,
+      published ? "failed" : "paused",
+    );
+    const readFirst = () =>
+      [first.path, accepted.path!].map((name) => f.vault.read(name).content);
+    const before = readFirst();
+    const response = path.join(f.vault.dataDir, "responses", job.id + ".json");
+    const saved = fs.readFileSync(response, "utf8");
+    pkg.write({ ...pkg.packet, comment: "changed while offline" });
+    assert.equal(f.captures.reviews.inspect(source.id).status, "conflict");
+    const history = () =>
+      f.vault.db
+        .prepare("SELECT * FROM source_review_events ORDER BY sequence")
+        .all();
+    const events = history();
+    writes.length = 0;
+    calls = 0;
+    f.restart();
+    const provider = t.mock.method(f.processing, "getProvider", async () => {
+      throw Error("no provider during recovery");
+    });
+    assert.equal((await run(job.id)).state, "review");
+    assert.equal((await run(job.id)).state, "review");
+    assert.equal(writes.length, published ? 0 : 1);
+    if (!published) assert.match(writes[0], /^Draft 2--/);
+    assert.equal(f.processing.proposals().length, 2);
+    assert.equal(f.processing.getProposal(first.id).status, "accepted");
+    const second = f.processing.proposals().find((p) => p.id !== first.id)!;
+    assert.equal(second.status, "pending");
+    assert.equal(second.markdown.trim(), "Result 2");
+    assert.equal(f.vault.read(second.path).metadata.status, "working");
+    assert.notEqual(f.vault.read(accepted.path!).metadata.status, "canonical");
+    assert.deepEqual(readFirst(), before);
+    assert.equal(snapshot(), frozen);
+    assert.equal(fs.readFileSync(response, "utf8"), saved);
+    const blocked = { code: "SOURCE_REVIEW_REQUIRED" };
+    await assert.rejects(
+      f.processing.accept(second.id, second.markdown, async () => {
+        throw Error("unexpected write");
+      }),
+      blocked,
+    );
+    await assert.rejects(f.processing.run(unsent.id), blocked);
+    // The raw output is unreadable as a draft. Dispatch would require a fresh check.
+    f.vault.db
+      .prepare(
+        "UPDATE job_items SET state='done',output='cached' WHERE job_id=?",
+      )
+      .run(invalid.id);
+    fs.writeFileSync(
+      path.join(f.vault.dataDir, "responses", invalid.id + ".json"),
+      JSON.stringify({ inputHash: invalid.snapshot.inputHash, raw: "invalid" }),
+    );
+    const stopped = await run(invalid.id);
+    assert.equal(stopped.state, "failed");
+    assert.match(stopped.error || "", /核对/);
+    assert.equal(provider.mock.callCount(), 0);
+    assert.equal(calls, 0);
+    assert.deepEqual(history(), events);
+    assert.equal(f.processing.getProposal(second.id).status, "pending");
+  });
+}
 test("rebuild cannot overwrite an in-flight acceptance; external edit is retained on conflict", async (t) => {
   const f = fixture(t),
     s = f.captures.add({ title: "input" }),

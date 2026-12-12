@@ -98,26 +98,45 @@ try {
   await expect(dialog).toContainText("PDF 第 1 页");
   await dialog.getByLabel("你的想法（可选）").fill("合成附言");
   const attempts = [];
+  let delayedRetry;
   await page.route("**/api/integrations/knowledge/answer", async (route) => {
     attempts.push(route.request().postDataJSON());
     if (attempts.length === 1) {
       assert.equal((await route.fetch()).status(), 201);
       await route.abort("connectionreset");
-    } else await route.continue();
+    } else {
+      // The export is durable while the UI still has no acknowledgement.
+      delayedRetry = { route, response: await route.fetch() };
+    }
   });
   await button(dialog, "发送到知识库").click();
   await expect(dialog.getByRole("alert")).toBeVisible();
   await button(dialog, "重试发送").click();
+  await expect.poll(() => delayedRetry?.response.status()).toBe(200);
+  await expect(button(dialog, "正在保存…")).toBeDisabled();
+  await expect(page.getByText(/已导出，等待接收/)).toHaveCount(0);
+  await delayedRetry.route.fulfill({ response: delayedRetry.response });
   await expect(dialog).toHaveCount(0);
+  await expect(
+    page.getByText("已导出，等待接收。可在萃思收集箱确认。", { exact: true }),
+  ).toBeVisible();
   assert.equal(attempts.length, 2);
   assert.deepEqual(attempts[0], attempts[1]);
   await save.click();
-  await expect(dialog).toContainText("已收藏");
+  await expect(dialog).toContainText("已导出，等待接收");
+  await expect(dialog).toContainText("接收和审核状态请在萃思收集箱查看");
+  await expect(button(dialog, "发送到知识库")).toHaveCount(0);
   await expect(dialog.getByLabel("你的想法（可选）")).toHaveValue("合成附言");
   await button(dialog, "关闭").click();
   assert.equal(starts().length, 1);
   assert.equal(mock.calls.filter((c) => c.method === "model/list").length, 1);
   await page.close();
+  // The durable export must be sufficient even if XiReader is no longer running.
+  reader.closeAllConnections();
+  await new Promise((resolve) => reader.close(resolve));
+  reader = null;
+  await runtime.close();
+  runtime = null;
   assert.equal(
     fs.readdirSync(path.join(vaultDir, "Paperdesk/Exports")).length,
     1,
@@ -148,22 +167,24 @@ try {
   const captures = service.captures.list();
   assert.equal(captures.length, 2);
   const answer = captures.find((c) => c.ref.kind === "ai-answer");
+  assert.equal(
+    service.captures.reviews.receipt(answer.ref.transferId)?.source_id,
+    answer.id,
+  );
   assert.equal(answer.ref.aiAnswer.page, 1);
   assert.match(answer.text, /合成附言/);
   assert.match(answer.text, /Synthetic answer/);
   assert.doesNotMatch(answer.text, /private question/);
   assert.equal(service.captures.reviews.inspect(answer.id).status, "valid");
   const sourceId = service.captures.reviews.owner(legacy.packet.id);
-  service.db
-    .prepare("INSERT INTO settings VALUES('provider',?)")
-    .run(
-      JSON.stringify({
-        baseUrl: base(provider),
-        model: "mock-review",
-        secret: "synthetic",
-        protocol: "responses",
-      }),
-    );
+  service.db.prepare("INSERT INTO settings VALUES('provider',?)").run(
+    JSON.stringify({
+      baseUrl: base(provider),
+      model: "mock-review",
+      secret: "synthetic",
+      protocol: "responses",
+    }),
+  );
   const work = await context.newPage();
   work.setDefaultTimeout(9000);
   // No local CLI or model discovery in a synthetic browser test.

@@ -1775,8 +1775,12 @@ export class Processing {
         .prepare("SELECT id FROM proposals WHERE job_id=? AND status='pending'")
         .get(p.jobId)
     )
+      // A failed or paused batch can still have unpublished drafts in its
+      // checkpoint. Accepting the visible subset must leave recovery available.
       this.vault.db
-        .prepare("UPDATE jobs SET state='completed' WHERE id=?")
+        .prepare(
+          "UPDATE jobs SET state='completed' WHERE id=? AND state='review'",
+        )
         .run(p.jobId);
     return note;
   }

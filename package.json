@@ -9,7 +9,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "lint": "prettier --check server shared src tests scripts/clean-artifacts.mjs scripts/test-reliability-ui.mjs scripts/demo.mjs scripts/test-materials-review.mjs",
+    "lint": "prettier --check server shared src tests scripts/clean-artifacts.mjs scripts/test-reliability-ui.mjs scripts/demo.mjs scripts/test-materials-review.mjs scripts/exchange-versions.mjs scripts/test-exchange-recovery.mjs scripts/test-answer-exchange.mjs",
     "typecheck": "tsc --noEmit",
     "clean:artifacts": "node scripts/clean-artifacts.mjs",
     "demo": "node --import tsx scripts/demo.mjs",
@@ -29,6 +29,7 @@
     "test:mcp": "node --import tsx scripts/test-mcp.mjs",
     "test:panel": "node --import tsx scripts/test-panel.mjs",
     "test:paperdesk": "node --import tsx scripts/test-paperdesk.mjs",
+    "test:exchange-recovery": "node --import tsx scripts/test-exchange-recovery.mjs",
     "test:answer-exchange": "node --import tsx scripts/test-answer-exchange.mjs",
     "test:packaged-paperdesk": "node scripts/test-packaged-paperdesk.mjs",
     "test:codex-host": "node --import tsx scripts/test-codex-host.mjs",
