@@ -95,18 +95,11 @@ import {
 } from "../shared/workspace-refresh";
 import { CollectionInbox } from "./CollectionInbox";
 import { Diff, Modal, Review, Settings } from "./Panels";
+import { useNoteEditors } from "./use-note-editors";
+import type { EditorTab } from "./note-editors";
+import { NoteConflictDialog } from "./NoteConflictDialog";
 import { assetUrl, resolvePath } from "./markdown";
 
-type Tab = {
-  note: Note;
-  content: string;
-  hash: string;
-  dirty: boolean;
-  generation: number;
-  status: "saved" | "saving" | "draft" | "error" | "conflict";
-  error?: string;
-  latest?: Note;
-};
 type MovePreview = {
   changes: { path: string; before: string; after: string }[];
 };
@@ -231,7 +224,7 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
     } | null>(null),
     [history, setHistory] = useState<any[] | null>(null),
     [historyItem, setHistoryItem] = useState<any>(null),
-    [conflict, setConflict] = useState(false),
+    [conflict, setConflict] = useState<EditorTab | null>(null),
     [moving, setMoving] = useState<NoteSummary | null>(null),
     [movePath, setMovePath] = useState(""),
     [movePreview, setMovePreview] = useState<
@@ -251,12 +244,7 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
   const [manualLink, setManualLink] = useState("");
   const [attachment, setAttachment] = useState<any>(null);
   const [importingPdfCite, setImportingPdfCite] = useState(false);
-  const [, draw] = useState(0),
-    tabs = useRef<Record<string, Tab>>({}),
-    saves = useRef<Partial<Record<string, Promise<void>>>>({}),
-    draftWrites = useRef<Partial<Record<string, Promise<void>>>>({}),
-    timers = useRef<Record<string, ReturnType<typeof setTimeout>>>({}),
-    editor = useRef<EditorHandle>(null),
+  const editor = useRef<EditorHandle>(null),
     imageInput = useRef<HTMLInputElement>(null),
     pdfCiteInput = useRef<HTMLInputElement>(null),
     activeRef = useRef(active),
@@ -267,7 +255,6 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
   const applied = useRef<WorkspaceStatus | null>(null);
   const appliedSession = useRef(0);
   const loadingLists = useRef(0);
-  const pendingTabReads = useRef(new Map<string, NoteSummary>());
   const [inboxChanges, setInboxChanges] = useState({
     tasks: 0,
     issues: 0,
@@ -303,7 +290,6 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
   );
   activeRef.current = active;
   statusRef.current = status;
-  const render = () => draw((n) => n + 1);
   const notify = (text: string, error = false, undo?: () => Promise<void>) => {
     setToast({ text, error, undo });
     if (toastTimer.current) clearTimeout(toastTimer.current);
@@ -312,36 +298,10 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
       undo ? 15000 : error ? 10000 : 4500,
     );
   };
-  const localKey = (p: string) =>
-    `kwb-draft:${statusRef.current?.vault?.id}:${p}`;
-  const recordDraft = (p: string, t: Tab) => {
-    if (window.workbench?.panel) {
-      // Opaque MCP sandboxes may not provide localStorage. Persist recovery
-      // drafts through the local service, in order, before the final save.
-      const body = { path: p, content: t.content, expectedHash: t.hash };
-      const pending = (draftWrites.current[p] || Promise.resolve())
-        .catch(() => {})
-        .then(() => api("PUT", "/draft", body))
-        .then(() => {});
-      draftWrites.current[p] = pending;
-      void pending.catch((e) =>
-        notify("本机草稿保存失败，请保留此面板：" + e.message, true),
-      );
-      return;
-    }
-    try {
-      localStorage.setItem(
-        localKey(p),
-        JSON.stringify({
-          content: t.content,
-          baseHash: t.hash,
-          savedAt: new Date().toISOString(),
-        }),
-      );
-    } catch {
-      notify("浏览器草稿空间不可用，请立即保存并保留当前窗口。", true);
-    }
-  };
+  const editors = useNoteEditors(
+    () => statusRef.current.vault.id,
+    (message) => notify(message, true),
+  );
   function refresh() {
     return refreshLists(false);
   }
@@ -393,8 +353,6 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
         setNotes((previous) =>
           JSON.stringify(previous) === JSON.stringify(n) ? previous : n,
         );
-        // A note open can still be in flight when this list arrives.
-        pendingTabReads.current = new Map(n.map((note) => [note.path, note]));
       }
       if (c) setCaptures(c);
       if (j) setJobs(j);
@@ -421,7 +379,10 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
           issues: prev.issues + Number(changed.has("issues")),
           captures: prev.captures + Number(!!c),
         }));
-      await reconcileEditors(generation);
+      await editors.reconcile(
+        n,
+        () => generation === refreshGeneration.current,
+      );
     } catch (error) {
       if (generation !== refreshGeneration.current) return;
       applied.current = null;
@@ -430,102 +391,24 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
       if (loadingLists.current === generation) loadingLists.current = 0;
     }
   }
-  async function reconcileEditors(generation: number) {
-    for (const path of Object.keys(tabs.current)) {
-      if (generation !== refreshGeneration.current) return;
-      const tab = tabs.current[path];
-      const latest = pendingTabReads.current.get(path);
-      if (!latest || latest.missing || !tab) continue;
-      if (
-        latest.hash === tab.hash ||
-        (tab.status === "conflict" && latest.hash === tab.latest?.hash)
-      ) {
-        pendingTabReads.current.delete(path);
-        continue;
-      }
-      if (saves.current[path]) continue;
-      try {
-        const version = tab.generation,
-          hash = tab.hash;
-        const remote = await api<Note>(
-          "GET",
-          "/note?path=" + encodeURIComponent(path),
-        );
-        if (
-          generation !== refreshGeneration.current ||
-          tabs.current[path] !== tab ||
-          tab.generation !== version ||
-          tab.hash !== hash ||
-          saves.current[path]
-        )
-          continue;
-        pendingTabReads.current.delete(path);
-        if (remote.hash === tab.hash) continue;
-        if (!tab.dirty) {
-          tab.note = remote;
-          tab.content =
-            remote.owner === "paperdesk" ? remote.body || "" : remote.content;
-          tab.hash = remote.hash;
-          tab.status = "saved";
-        } else {
-          tab.latest = remote;
-          tab.status = "conflict";
-          tab.error = "检测到外部修改，请核对后继续。";
-        }
-        render();
-      } catch {
-        /* A temporarily unavailable cloud file is not treated as deleted. */
-      }
-    }
-  }
   async function loadTabIfNeeded(path: string, generation?: number) {
-    if (tabs.current[path]) return true;
-    const note = await api<Note>(
-        "GET",
-        "/note?path=" + encodeURIComponent(path),
-      ),
-      original = note.owner === "paperdesk" ? note.body || "" : note.content;
-    if (generation !== undefined && generation !== openGeneration.current)
-      return false;
-    let draft = note.draft;
-    try {
-      const stored = localStorage.getItem(localKey(path));
-      if (stored) {
-        const candidate = JSON.parse(stored);
-        if (!draft || candidate.savedAt > draft.savedAt) draft = candidate;
-      }
-    } catch {}
-    const recovered = draft && draft.content !== original;
-    tabs.current[path] = {
-      note,
-      content: recovered ? draft!.content : original,
-      hash: recovered ? draft!.baseHash : note.hash,
-      dirty: Boolean(recovered),
-      generation: 0,
-      status: recovered
-        ? draft!.baseHash === note.hash
-          ? "draft"
-          : "conflict"
-        : "saved",
-      ...(recovered && draft!.baseHash !== note.hash
-        ? {
-            latest: note,
-            error: "恢复的草稿与当前文件版本不同，请核对差异。",
-          }
-        : {}),
-    };
+    if (editors.get(path)) return true;
+    const tab = await editors.open(
+      path,
+      () => generation === undefined || generation === openGeneration.current,
+    );
+    if (!tab) return false;
     setTabOrder((prev) => (prev.includes(path) ? prev : [...prev, path]));
-    if (recovered) notify("已恢复未提交草稿，请核对后保存。");
+    if (tab.dirty) notify("已恢复未提交草稿，请核对后保存。");
     return true;
   }
   async function openSplitNote(path: string) {
     if (inboxLeave.current && !(await inboxLeave.current())) return;
     try {
-      await loadTabIfNeeded(path);
+      if (!(await loadTabIfNeeded(path))) return;
       setSplitPath(path);
       setRight(false);
       setView("all");
-      render();
     } catch (e) {
       notify((e as Error).message, true);
     }
@@ -546,7 +429,7 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
     try {
       if (!(await loadTabIfNeeded(path, generation))) return;
       if (childPath) {
-        const references = noteBodyLinks(tabs.current[path].content).filter(
+        const references = noteBodyLinks(editors.get(path)!.content).filter(
           ({ target, style }) =>
             localLinkTarget(target, path, style) === childPath ||
             resolveIndexedLink(target, path, style) === childPath,
@@ -562,95 +445,10 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
       setView("all");
       setQuery("");
       setResults(null);
-      render();
     } catch (e) {
       if (generation === openGeneration.current)
         notify((e as Error).message, true);
     }
-  }
-  function change(path: string, content: string) {
-    const t = tabs.current[path];
-    if (!t || t.content === content) return;
-    t.content = content;
-    t.dirty = true;
-    t.generation++;
-    if (t.status !== "conflict") t.status = "draft";
-    recordDraft(path, t);
-    render();
-    clearTimeout(timers.current[path]);
-    timers.current[path] = setTimeout(
-      () => void flushPath(path).catch(() => {}),
-      900,
-    );
-  }
-  async function flushPath(path: string): Promise<void> {
-    clearTimeout(timers.current[path]);
-    if (saves.current[path]) return saves.current[path];
-    const work = (async () => {
-      const t = tabs.current[path];
-      while (t?.dirty) {
-        if (t.status === "conflict") throw new Error("请先处理笔记修改冲突");
-        const generation = t.generation,
-          content = t.content,
-          hash = t.hash;
-        t.status = "saving";
-        render();
-        try {
-          await draftWrites.current[path]?.catch(() => {});
-          await api("PUT", "/draft", { path, content, expectedHash: hash });
-          const saved = await api<Note>("PUT", "/note", {
-            path,
-            content,
-            expectedHash: hash,
-          });
-          t.note = saved;
-          t.hash = saved.hash;
-          t.error = undefined;
-          if (t.generation === generation) {
-            t.dirty = false;
-            t.status = "saved";
-            try {
-              const local = localStorage.getItem(localKey(path));
-              if (local && JSON.parse(local).content === content)
-                localStorage.removeItem(localKey(path));
-            } catch {}
-          } else {
-            t.status = "draft";
-            recordDraft(path, t);
-          }
-          render();
-        } catch (error) {
-          const e = error as any;
-          t.status = e.code === "VERSION_CONFLICT" ? "conflict" : "error";
-          t.error = e.message;
-          if (t.status === "conflict")
-            try {
-              t.latest = await api<Note>(
-                "GET",
-                "/note?path=" + encodeURIComponent(path),
-              );
-            } catch {}
-          recordDraft(path, t);
-          render();
-          throw e;
-        }
-      }
-    })();
-    saves.current[path] = work;
-    try {
-      await work;
-    } finally {
-      delete saves.current[path];
-    }
-  }
-  async function flushAll() {
-    const outcomes = await Promise.allSettled(
-      Object.keys(tabs.current).map(flushPath),
-    );
-    const fail = outcomes.find((o) => o.status === "rejected") as
-      | PromiseRejectedResult
-      | undefined;
-    if (fail) throw fail.reason;
   }
   useEffect(() => {
     void refresh().catch((e) => notify(e.message, true));
@@ -660,21 +458,15 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
     const reconnect = () =>
       void refreshLists(true).catch((e) => notify(e.message, true));
     window.addEventListener("online", reconnect);
-    const unregister = window.workbench?.onFlush(flushAll);
     const captureOff = window.workbench?.onCapture(() => {
       void refresh();
       notify("截图已进入收集箱");
     });
-    const before = (e: BeforeUnloadEvent) => {
-      if (Object.values(tabs.current).some((t) => t.dirty)) {
-        e.preventDefault();
-        e.returnValue = "";
-      }
-    };
     const key = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
-        void flushAll()
+        void editors
+          .flushAll()
           .then(() => notify("已保存"))
           .catch((error) => notify(error.message, true));
       }
@@ -701,20 +493,16 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
     };
     window.addEventListener("focus", resume);
     document.addEventListener("visibilitychange", resume);
-    window.addEventListener("beforeunload", before);
     window.addEventListener("keydown", key);
     return () => {
       clearInterval(timer);
       refreshGeneration.current++;
       openGeneration.current++;
       window.removeEventListener("online", reconnect);
-      unregister?.();
       captureOff?.();
       window.removeEventListener("focus", resume);
       document.removeEventListener("visibilitychange", resume);
-      window.removeEventListener("beforeunload", before);
       window.removeEventListener("keydown", key);
-      for (const timer of Object.values(timers.current)) clearTimeout(timer);
     };
   }, []);
   useEffect(() => {
@@ -768,7 +556,7 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
   }
   async function switchWorkspace(folder: string) {
     try {
-      await flushAll();
+      await editors.flushAll();
       if (!(await navigate("all"))) return;
       selectWorkspace(folder);
       if (folder) setScope("workbench");
@@ -823,7 +611,7 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
       return;
     }
     try {
-      await flushAll();
+      await editors.flushAll();
       setFolderDeleting(
         await api<FolderTrashPreview>(
           "GET",
@@ -836,7 +624,7 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
   }
   async function renameFolder(name: string) {
     const from = folderRenaming;
-    await flushAll();
+    await editors.flushAll();
     const { path: to } = await api<{ path: string }>(
       "POST",
       "/folders/rename",
@@ -850,43 +638,18 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
       ...prior,
       folders: prior.folders.map(move).sort((a, b) => a.localeCompare(b, "zh")),
     }));
-    const previousActive = activeRef.current;
-    const keys = Object.keys(tabs.current).filter((key) => inFolder(key, from));
-    const results = await Promise.allSettled(
-      keys.map(async (key) => {
-        const path = move(key);
-        const note = await api<Note>(
-          "GET",
-          "/note?path=" + encodeURIComponent(path),
-        );
-        return { key, path, note };
-      }),
-    );
-    for (const key of keys) delete tabs.current[key];
-    for (const result of results) {
-      if (result.status !== "fulfilled") continue;
-      const { path, note } = result.value;
-      tabs.current[path] = {
-        note,
-        content: note.content,
-        hash: note.hash,
-        generation: 0,
-        dirty: false,
-        status: "saved",
-      };
-    }
-    setTabOrder((order) =>
-      order.map(move).filter((path) => Boolean(tabs.current[path])),
-    );
-    if (inFolder(previousActive, from))
-      setActive(tabs.current[move(previousActive)] ? move(previousActive) : "");
+    const { remap, incomplete } = await editors.relocate(move);
+    setTabOrder((order) => order.map(remap).filter(Boolean));
+    setActive(remap);
+    setSplitPath(remap);
     setReferenceJump(null);
     setResults(null);
     setFolderRenaming("");
     notify(
-      results.some((result) => result.status === "rejected")
-        ? "文件夹已改名，部分标签页需要从侧栏重新打开。"
+      incomplete
+        ? "文件夹已改名，部分标签页未能更新。请保留未保存的输入，从侧栏打开新路径核对。"
         : "文件夹已改名",
+      incomplete,
     );
     void refresh().catch((error) => notify(error.message, true));
   }
@@ -895,15 +658,18 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
     const { path, hash } = folderDeleting;
     setFolderActionPending(true);
     try {
-      await flushAll();
+      await editors.flushAll();
       const receipt = await api<DeletedFolder>("POST", "/folders/trash", {
         path,
         expectedHash: hash,
       });
       refreshGeneration.current++;
       openGeneration.current++;
-      for (const key of Object.keys(tabs.current)) {
-        if (inFolder(key, path)) removeTab(key);
+      for (const key of editors.paths()) {
+        if (inFolder(key, path)) {
+          editors.remove(key);
+          detachTab(key);
+        }
       }
       if (inFolder(workspace, path)) selectWorkspace("");
       setFolders((prior) => ({
@@ -978,7 +744,7 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
     );
   }
   function startCreateChild(path: string, anchor: ChildNoteAnchor) {
-    const tab = tabs.current[path];
+    const tab = editors.get(path);
     if (!tab || tab.note.owner === "paperdesk") return;
     setCreation({
       parent: { ...anchor, path, requestId: crypto.randomUUID() },
@@ -989,28 +755,26 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
     let note: Note;
     if (parent) {
       const { path, content, offset, placement, requestId } = parent;
-      const tab = tabs.current[path];
       const checkPosition = () => {
-        if (!tab || tabs.current[path] !== tab || tab.content !== content)
+        const current = editors.get(path);
+        if (!current || current.content !== content)
           throw new Error("父笔记已修改，请重新在正文选择插入位置。");
+        return current;
       };
       checkPosition();
-      await flushPath(path);
-      checkPosition();
+      await editors.flush(path);
+      const tab = checkPosition();
       const result = await api<ChildNoteResult>("POST", "/notes", {
         ...input,
         parent: { path, offset, placement, requestId, expectedHash: tab.hash },
       });
       note = result.child;
-      if (tabs.current[path] === tab && tab.content === content) {
-        if (activeRef.current === path && result.insertion)
-          editor.current?.applySavedInsertion(content, result.insertion);
-        tab.note = result.parent;
-        tab.hash = result.parent.hash;
-        tab.content = result.parent.content;
-        tab.status = "saved";
-        tab.generation++;
-      }
+      if (
+        editors.applySaved(tab, result.parent) &&
+        activeRef.current === path &&
+        result.insertion
+      )
+        editor.current?.applySavedInsertion(content, result.insertion);
     } else {
       note = await api<Note>("POST", "/notes", input);
       setScope("workbench");
@@ -1022,8 +786,8 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
     void refresh().catch((e) => notify(e.message, true));
     await openNote(note.path);
   }
-  function removeTab(path: string) {
-    delete tabs.current[path];
+  function detachTab(path: string) {
+    setSplitPath((current) => (current === path ? "" : current));
     setTabOrder((prev) => {
       const next = prev.filter((p) => p !== path);
       if (activeRef.current === path) setActive(next.at(-1) || "");
@@ -1032,8 +796,8 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
   }
   async function closeTab(path: string) {
     try {
-      await flushPath(path);
-      removeTab(path);
+      await editors.close(path);
+      detachTab(path);
     } catch (e) {
       notify("笔记尚未保存，标签页已保留：" + (e as Error).message, true);
     }
@@ -1061,10 +825,11 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
         if (activeRef.current === targetPath && editor.current) {
           editor.current.insertAtCursor(snippet);
         } else {
-          const tab = tabs.current[targetPath];
-          if (tab) change(targetPath, tab.content + "\n\n" + snippet + "\n");
+          const tab = editors.get(targetPath);
+          if (tab)
+            editors.change(targetPath, tab.content + "\n\n" + snippet + "\n");
         }
-        await flushPath(targetPath);
+        await editors.flush(targetPath);
         await refresh();
         notify(`已导入并引用 ${citations.length} 份 PDF`);
       }
@@ -1165,7 +930,7 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
   async function showHistory() {
     if (!active) return;
     try {
-      await flushPath(active);
+      await editors.flush(active);
       const list = await api<any[]>(
         "GET",
         "/history?path=" + encodeURIComponent(active),
@@ -1179,37 +944,21 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
   async function restoreHistory() {
     if (!historyItem || !active) return;
     try {
-      const t = tabs.current[active],
-        saved = await api<Note>("POST", "/history/restore", {
-          path: active,
-          id: historyItem.id,
-          expectedHash: t.hash,
-        });
-      t.note = saved;
-      t.hash = saved.hash;
-      t.content =
-        saved.owner === "paperdesk" ? saved.body || "" : saved.content;
-      t.dirty = false;
-      t.status = "saved";
-      render();
+      await editors.flush(active);
+      const tab = editors.get(active);
+      if (!tab) return;
+      const saved = await api<Note>("POST", "/history/restore", {
+        path: active,
+        id: historyItem.id,
+        expectedHash: tab.hash,
+      });
+      editors.applySaved(tab, saved);
       setHistory(null);
       await refresh();
       notify("已恢复历史版本，恢复前的内容也已保留。");
     } catch (e) {
       notify((e as Error).message, true);
     }
-  }
-  async function flushNoteAction(path: string) {
-    if (!tabs.current[path]) {
-      let draft: string | null = null;
-      try {
-        draft = localStorage.getItem(localKey(path));
-      } catch {
-        // The embedded panel uses the recovery draft checked by the service.
-      }
-      if (draft) throw new Error("请先打开这篇笔记，处理未保存的草稿。");
-    }
-    await flushPath(path);
   }
   async function copyNoteLink(note: NoteSummary) {
     const stem = note.path.replace(/\.md$/i, "");
@@ -1226,16 +975,17 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
   async function trashNote() {
     if (!deleting || noteActionPending) return;
     const { path, hash } = deleting;
-    const dirty = tabs.current[path]?.dirty;
+    const dirty = editors.get(path)?.dirty;
     setNoteActionPending(true);
     try {
-      await flushNoteAction(path);
+      await editors.prepareAction(path);
       const receipt = await api<DeletedNote>("POST", "/note/trash", {
         path,
-        expectedHash: dirty ? (tabs.current[path]?.hash ?? hash) : hash,
+        expectedHash: dirty ? (editors.get(path)?.hash ?? hash) : hash,
       });
       openGeneration.current++;
-      removeTab(path);
+      editors.remove(path);
+      detachTab(path);
       setNotes((prev) => prev.filter((note) => note.path !== path));
       setResults((prev) => prev?.filter((note) => note.path !== path) ?? null);
       setDeleting(null);
@@ -1268,8 +1018,8 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
     if (!title || title === note.title) return;
     setNoteActionPending(true);
     try {
-      await flushNoteAction(path);
-      const tab = tabs.current[path];
+      await editors.prepareAction(path);
+      const tab = editors.get(path);
       if (tab && tab.note.title !== note.title)
         throw new Error("笔记标题已有变化，请重新打开标题窗口后再试。");
       const saved = await api<Note>("POST", "/note/title", {
@@ -1277,11 +1027,7 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
         title,
         expectedHash: tab?.hash ?? note.hash,
       });
-      if (tab) {
-        tab.note = saved;
-        tab.content = saved.content;
-        tab.hash = saved.hash;
-      }
+      if (tab) editors.applySaved(tab, saved);
       setTitleEdit(null);
       notify("标题已保存");
       void refresh().catch((e) => notify(e.message, true));
@@ -1304,8 +1050,8 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
     const to = movePath;
     setNoteActionPending(true);
     try {
-      await flushNoteAction(from);
-      const tab = tabs.current[from];
+      await editors.prepareAction(from);
+      const tab = editors.get(from);
       const hash = tab?.hash ?? moving.hash;
       if (!apply) {
         const preview = await api<MovePreview>("POST", "/note/move", {
@@ -1328,16 +1074,10 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
         apply: true,
       });
       if (tab) {
-        delete tabs.current[from];
-        tabs.current[note.path] = {
-          note,
-          content: note.content,
-          hash: note.hash,
-          dirty: false,
-          generation: 0,
-          status: "saved",
-        };
+        if (!editors.applySaved(tab, note))
+          throw new Error("笔记已移动，原标签页有新修改，请核对后再保存。");
         setTabOrder((order) => order.map((p) => (p === from ? note.path : p)));
+        setSplitPath((path) => (path === from ? note.path : path));
       }
       if (activeRef.current === from) {
         setActive(note.path);
@@ -1352,7 +1092,8 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
       setNoteActionPending(false);
     }
   }
-  const t = tabs.current[active],
+  const t = editors.get(active),
+    splitTab = editors.get(splitPath),
     pending = proposals.filter(
       (p) => p.status === "pending" && !p.supersededBy,
     ).length;
@@ -1428,7 +1169,8 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
             }
             onClick={() => {
               if (window.workbench)
-                void flushAll()
+                void editors
+                  .flushAll()
                   .then(() => window.workbench!.chooseVault())
                   .catch((e) => notify(e.message, true));
               else notify("切换知识库请使用桌面应用。");
@@ -1513,7 +1255,8 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
                   value={scope}
                   onChange={(event) => {
                     const next = event.target.value as "workbench" | "vault";
-                    void flushAll()
+                    void editors
+                      .flushAll()
                       .then(async () => {
                         if (!(await navigate("all"))) return;
                         setActive("");
@@ -1627,7 +1370,7 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
             managedRoot={folders.root}
             folders={query ? [] : folders.folders}
             active={["inbox", "review"].includes(view) ? "" : active}
-            dirty={(p) => Boolean(tabs.current[p]?.dirty)}
+            dirty={(p) => Boolean(editors.get(p)?.dirty)}
             canOptimize={Boolean(status?.capabilities?.noteOptimization)}
             onOpen={(p) => void openNote(p)}
             onOpenSplit={(p) => void openSplitNote(p)}
@@ -1637,8 +1380,8 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
               else if (action === "move") startMove(note);
               else if (action === "copy-link") void copyNoteLink(note);
               else if (action === "optimize")
-                setOptimizing(tabs.current[note.path]?.note ?? note);
-              else setDeleting(tabs.current[note.path]?.note ?? note);
+                setOptimizing(editors.get(note.path)?.note ?? note);
+              else setDeleting(editors.get(note.path)?.note ?? note);
             }}
           />
           {!visible.length && (
@@ -1715,12 +1458,12 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
                       }}
                     >
                       <FileText size={12} />
-                      <span>{tabs.current[p]?.note.title}</span>
-                      {tabs.current[p]?.dirty && <b>•</b>}
+                      <span>{editors.get(p)?.note.title}</span>
+                      {editors.get(p)?.dirty && <b>•</b>}
                     </button>
                     <button
                       className="tab-close"
-                      aria-label={`关闭 ${tabs.current[p]?.note.title}`}
+                      aria-label={`关闭 ${editors.get(p)?.note.title}`}
                       onClick={() => void closeTab(p)}
                     >
                       <X size={11} />
@@ -1826,9 +1569,9 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
                           if (activeRef.current === destination)
                             editor.current?.insert("\n" + text + "\n");
                           else {
-                            const tab = tabs.current[destination];
+                            const tab = editors.get(destination);
                             if (tab)
-                              change(
+                              editors.change(
                                 destination,
                                 tab.content + "\n" + text + "\n",
                               );
@@ -2034,7 +1777,7 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
             folders={folders}
             workspace={activeWorkspace}
             onOpen={openNote}
-            saveTarget={flushNoteAction}
+            saveTarget={(path) => editors.prepareAction(path)}
             refresh={refresh}
             notify={notify}
           />
@@ -2150,7 +1893,17 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
                       <span>
                         {t.error || "文件已有新修改，自动保存已暂停。"}
                       </span>
-                      <button onClick={() => setConflict(true)}>
+                      <button
+                        onClick={() => {
+                          void editors
+                            .review(t)
+                            .then((review) => {
+                              if (activeRef.current === active)
+                                setConflict(review);
+                            })
+                            .catch((e) => notify(e.message, true));
+                        }}
+                      >
                         核对差异
                       </button>
                     </div>
@@ -2160,9 +1913,9 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
                       <span>{t.error}</span>
                       <button
                         onClick={() =>
-                          void flushPath(active).catch((e) =>
-                            notify(e.message, true),
-                          )
+                          void editors
+                            .flush(active)
+                            .catch((e) => notify(e.message, true))
                         }
                       >
                         重试保存
@@ -2180,7 +1933,7 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
                     path={active}
                     content={t.content}
                     source={source}
-                    onChange={(content) => change(active, content)}
+                    onChange={(content) => editors.change(active, content)}
                     onSelectionChange={setEditorSelection}
                     onImages={insertImages}
                     onLink={followLink}
@@ -2216,7 +1969,8 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
                       <span className="status-divider">·</span>
                       <button
                         onClick={() =>
-                          void flushPath(active)
+                          void editors
+                            .flush(active)
                             .then(() => notify("已保存"))
                             .catch((e) => notify(e.message, true))
                         }
@@ -2226,7 +1980,7 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
                     </span>
                   </footer>
                 </section>
-                {splitPath && tabs.current[splitPath] && (
+                {splitPath && splitTab && (
                   <section
                     className="split-derivation-pane"
                     aria-label="分屏对照笔记"
@@ -2234,7 +1988,7 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
                     <header className="split-pane-header">
                       <div className="split-pane-title">
                         <Columns2 size={14} />
-                        <strong>{tabs.current[splitPath].note.title}</strong>
+                        <strong>{splitTab.note.title}</strong>
                       </div>
                       <div className="split-pane-actions">
                         <button
@@ -2262,9 +2016,9 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
                     <Editor
                       key={"split:" + splitPath}
                       path={splitPath}
-                      content={tabs.current[splitPath].content}
+                      content={splitTab.content}
                       source={false}
-                      onChange={(content) => change(splitPath, content)}
+                      onChange={(content) => editors.change(splitPath, content)}
                       onImages={insertImages}
                       onLink={followLink}
                       loadLinkPreview={loadLinkPreview}
@@ -2624,12 +2378,12 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
                           )}
                           capabilities={status?.capabilities || {}}
                           onBeforeSend={async () => {
-                            const currentTab = tabs.current[active];
+                            const currentTab = editors.get(active);
                             if (
                               currentTab?.dirty &&
                               currentTab.status !== "conflict"
                             ) {
-                              await flushPath(active);
+                              await editors.flush(active);
                             }
                           }}
                           onInsertAtCursor={(text) => {
@@ -2866,7 +2620,7 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
           capabilities={status?.capabilities || {}}
           initialInstruction={optimizeInstruction}
           saveSelected={async (paths) => {
-            await Promise.all(paths.map(flushNoteAction));
+            await Promise.all(paths.map((path) => editors.prepareAction(path)));
           }}
           onClose={() => {
             setOptimizing(null);
@@ -2926,65 +2680,13 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
           </footer>
         </Modal>
       )}
-      {conflict && t && (
-        <Modal title="核对两份内容" wide onClose={() => setConflict(false)}>
-          <p className="muted">
-            绿色为当前草稿新增的部分，红色为当前草稿中删去的外部内容。
-          </p>
-          <Diff
-            before={
-              t.latest?.owner === "paperdesk"
-                ? t.latest.body || ""
-                : t.latest?.content || ""
-            }
-            after={t.content}
-          />
-          <footer className="modal-footer">
-            <button
-              className="secondary"
-              onClick={() => {
-                if (!t.latest) return;
-                const preserved = t.content;
-                void api("PUT", "/draft", {
-                  path: active,
-                  content: preserved,
-                  expectedHash: t.hash,
-                }).then(() => {
-                  t.hash = t.latest!.hash;
-                  t.note = t.latest!;
-                  t.content =
-                    t.latest!.owner === "paperdesk"
-                      ? t.latest!.body || ""
-                      : t.latest!.content;
-                  t.dirty = false;
-                  t.status = "saved";
-                  render();
-                  setConflict(false);
-                  notify("已载入外部版本；原草稿仍保留在本机。");
-                });
-              }}
-            >
-              载入外部版本
-            </button>
-            <button
-              className="primary"
-              onClick={() => {
-                if (!t.latest) return;
-                t.hash = t.latest.hash;
-                t.note = t.latest;
-                t.status = "draft";
-                t.dirty = true;
-                setConflict(false);
-                render();
-                void flushPath(active)
-                  .then(() => notify("已按核对后的版本保存"))
-                  .catch((e) => notify(e.message, true));
-              }}
-            >
-              确认用当前草稿保存
-            </button>
-          </footer>
-        </Modal>
+      {conflict && (
+        <NoteConflictDialog
+          tab={conflict}
+          editors={editors}
+          onClose={() => setConflict(null)}
+          notify={notify}
+        />
       )}
       {manualLink && (
         <Modal

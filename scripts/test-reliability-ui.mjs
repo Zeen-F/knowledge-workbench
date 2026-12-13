@@ -311,6 +311,89 @@ try {
     "late list after reconnect cannot replace newer notes or editor content",
   );
 
+  // Hold the acknowledgement after the file is already written. The second
+  // revision must survive both the late acknowledgement and a failed close.
+  const saveButton = page.locator(".editor-status button");
+  const appendText = async (text) => {
+    await noteEditor.click();
+    await noteEditor.press(
+      process.platform === "darwin" ? "Meta+ArrowDown" : "Control+End",
+    );
+    await page.keyboard.insertText("\n" + text);
+  };
+  const draftKey = `kwb-draft:${service.vaultId}:Beta.md`;
+  const localDraft = () =>
+    page.evaluate(
+      (key) => JSON.parse(localStorage.getItem(key) || "null"),
+      draftKey,
+    );
+  const held = Promise.withResolvers();
+  let firstHash;
+  const writes = [];
+  await page.route("**/api/note", async (route) => {
+    const request = route.request();
+    if (request.method() !== "PUT" || request.postDataJSON().path !== "Beta.md")
+      return route.continue();
+    writes.push(request.postDataJSON());
+    if (writes.length === 1) {
+      const response = await route.fetch();
+      firstHash = (await response.json()).hash;
+      await held.promise;
+      await route.fulfill({ response });
+    } else {
+      await route.fulfill({
+        status: 503,
+        json: { error: "synthetic save unavailable" },
+      });
+    }
+  });
+  try {
+    await appendText("第一轮保存");
+    await saveButton.click();
+    await expect.poll(() => firstHash).toBeTruthy();
+    await appendText("第二轮输入");
+    await page
+      .locator(".note-list")
+      .getByRole("button", { name: "Alpha", exact: true })
+      .click();
+    await appendText("独立保存另一篇");
+    await saveButton.click();
+    await expect(page.locator(".editor-status")).toContainText(
+      "已保存到知识库",
+    );
+    expect(fs.readFileSync(path.join(vaultDir, "Alpha.md"), "utf8")).toContain(
+      "独立保存另一篇",
+    );
+    expect(fs.readFileSync(beta, "utf8")).not.toContain("第二轮输入");
+    expect((await localDraft()).content).toContain("第二轮输入");
+  } finally {
+    held.resolve();
+  }
+  await page
+    .locator(".tab-strip")
+    .getByRole("button", { name: /^Beta/ })
+    .click();
+  await expect(page.locator(".editor-status")).toContainText("保存未完成");
+  await expect(noteEditor).toContainText("第二轮输入");
+  expect(writes[1].expectedHash).toBe(firstHash);
+  expect((await localDraft()).baseHash).toBe(firstHash);
+  await page.getByRole("button", { name: "关闭 Beta", exact: true }).click();
+  await expect(page.locator(".toast")).toContainText("标签页已保留");
+  await expect(noteEditor).toContainText("第二轮输入");
+  expect(
+    await page.evaluate(() =>
+      window.dispatchEvent(new Event("beforeunload", { cancelable: true })),
+    ),
+  ).toBe(false);
+  await page.unroute("**/api/note");
+  await page.getByRole("button", { name: "重试保存", exact: true }).click();
+  await expect(page.locator(".editor-status")).toContainText("已保存到知识库");
+  expect(await localDraft()).toBeNull();
+  expect(fs.readFileSync(beta, "utf8")).toContain("第二轮输入");
+  checks.push(
+    "late acknowledgement, independent editing, failed close, retained draft and retry",
+  );
+
   await noteEditor.click();
   await page.keyboard.insertText("本地编辑需要保留");
   fs.writeFileSync(beta, "# Beta\n\n外部编辑需要保留");
@@ -319,6 +402,28 @@ try {
   await expect(noteEditor).toContainText("本地编辑需要保留");
   expect(fs.readFileSync(beta, "utf8")).toContain("外部编辑需要保留");
   checks.push("external edit preserves dirty editor and disk versions");
+  const reviewConflict = page.getByRole("button", {
+    name: "核对差异",
+    exact: true,
+  });
+  await reviewConflict.click();
+  const diff = page.getByRole("dialog", { name: "核对两份内容" });
+  await expect(diff).toBeVisible();
+  fs.writeFileSync(beta, "# Beta\n\n核对期间又有更新");
+  await diff.getByRole("button", { name: "确认用当前草稿保存" }).click();
+  await expect(diff).toHaveCount(0);
+  await expect(page.locator(".editor-status")).toContainText("冲突待核对");
+  expect(fs.readFileSync(beta, "utf8")).toContain("核对期间又有更新");
+  await expect(noteEditor).toContainText("本地编辑需要保留");
+  await reviewConflict.click();
+  await diff.getByRole("button", { name: "载入外部版本" }).click();
+  await expect(noteEditor).toContainText("核对期间又有更新");
+  expect(service.vault.read("Beta.md").draft.content).toContain(
+    "本地编辑需要保留",
+  );
+  checks.push(
+    "a second external write invalidates the reviewed version and the local copy survives",
+  );
   const source = service.captures.list()[0];
   const job = service.processing.create([source.id], [], "codex", "");
   const proposal = service.processing.submit(
