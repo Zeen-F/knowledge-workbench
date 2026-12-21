@@ -105,6 +105,7 @@ export class Vault {
   private unreadableDrafts = new Set<string>();
   private scanSignatures = new Map<string, string>();
   private scanAuditOffset = 0;
+  private linkPathsCache: { paths: string[]; at: number } | null = null;
   private rebuildRelations: boolean;
   private ftsRows = new Map<string, (number | bigint)[]>();
   private ftsDataVersion = -1;
@@ -183,11 +184,23 @@ export class Vault {
     // Also reject junctions that point at another folder inside the parent vault.
     return safePath(this.scope, portable(path.relative(this.scope, file)));
   }
-  linkPaths(): string[] {
+  private invalidateLinkPaths() {
+    this.linkPathsCache = null;
+  }
+  linkPaths(options: { fresh?: boolean } = {}): string[] {
     if (!this.scopePath)
-      return this.list()
-        .filter((note) => !note.missing)
-        .map((note) => note.path);
+      return (
+        this.db.prepare("SELECT path FROM notes WHERE missing=0").all() as {
+          path: string;
+        }[]
+      ).map((row) => row.path);
+    const nowMs = Date.now();
+    if (
+      !options.fresh &&
+      this.linkPathsCache &&
+      nowMs - this.linkPathsCache.at < 5000
+    )
+      return [...this.linkPathsCache.paths];
     // A short wiki name keeps the parent vault's meaning. Only enumerate names
     // outside the chosen folder; never read/index their Markdown bodies.
     const paths: string[] = [];
@@ -230,7 +243,8 @@ export class Vault {
       }
     };
     walk(this.root);
-    return paths;
+    this.linkPathsCache = { paths, at: nowMs };
+    return [...paths];
   }
   resolveLink(target: string, from: string, style: "wiki" | "markdown") {
     this.absolute(from);
@@ -474,6 +488,7 @@ export class Vault {
     for (const name of this.knownFolders)
       if (inFolder(name, folder)) this.knownFolders.delete(name);
     this.folderRevision++;
+    this.invalidateLinkPaths();
     return receipt;
   }
   restoreFolder(receipt: DeletedFolder) {
@@ -515,7 +530,12 @@ export class Vault {
     if (snapshot.files) {
       this.scan({ incremental: true });
       const moving = this.folderNotes(from);
-      const rewrite = createLinkRewriter(from, to, this.linkPaths(), true);
+      const rewrite = createLinkRewriter(
+        from,
+        to,
+        this.linkPaths({ fresh: true }),
+        true,
+      );
       for (const summary of this.list()) {
         if (summary.missing || summary.owner === "paperdesk") continue;
         const note = this.read(summary.path);
@@ -695,6 +715,7 @@ export class Vault {
     return result;
   }
   index(relative: string) {
+    this.invalidateLinkPaths();
     const n = this.read(relative);
     this.db
       .prepare(
@@ -835,6 +856,7 @@ export class Vault {
     } = {},
   ) {
     this.warnings = [];
+    this.invalidateLinkPaths();
     const folders = new Set<string>();
     const changedDrafts: { id: string; path: string }[] = [];
     const draftRoot = this.managed + "/Drafts/";
@@ -1215,6 +1237,7 @@ export class Vault {
     }
     this.db.prepare("UPDATE notes SET missing=1 WHERE path=?").run(relative);
     this.scanSignatures.delete(relative);
+    this.invalidateLinkPaths();
     return { id, path: relative, hash: note.hash };
   }
   restoreDeletedNote({ id, path: relative, hash }: DeletedNote) {
@@ -1550,7 +1573,9 @@ export class Vault {
     if (!to.endsWith(".md") || fs.existsSync(target))
       throw new AppError("目标已存在或不是 Markdown 文件", 409);
     const all = this.list().filter((n) => !n.missing),
-      paths = this.scopePath ? this.linkPaths() : all.map((n) => n.path),
+      paths = this.scopePath
+        ? this.linkPaths({ fresh: true })
+        : all.map((n) => n.path),
       rewrite = createLinkRewriter(from, to, paths);
     const updates = all
       .map((n) => this.read(n.path))

@@ -1208,7 +1208,13 @@ export class Processing {
     this.vault.index(relative);
     return this.getProposal(id);
   }
-  proposal(row: any): Proposal {
+  proposal(
+    row: any,
+    precomputedRevisions?: Map<
+      string,
+      { supersededBy?: string; revising?: boolean }
+    >,
+  ): Proposal {
     const note = this.vault.read(row.path);
     const state = note.metadata.kb_review_state;
     const identity = note.metadata.kb_proposal as any;
@@ -1219,7 +1225,15 @@ export class Processing {
       identity?.jobId !== row.job_id
     )
       throw new AppError("草稿身份或审核状态无效，请先修复 Markdown", 409);
-    if (!this.accepting.has(row.id)) {
+    const nextState = String(state);
+    const nextAcceptedPath = note.metadata.kb_accepted_path
+      ? String(note.metadata.kb_accepted_path)
+      : null;
+    if (
+      !this.accepting.has(row.id) &&
+      (row.status !== nextState ||
+        (row.accepted_path ?? null) !== nextAcceptedPath)
+    ) {
       // Markdown owns review decisions; SQLite only caches an observed version.
       if (digest(readUtf8(this.vault.absolute(row.path))) !== note.hash)
         throw new AppError(
@@ -1231,17 +1245,14 @@ export class Processing {
         .prepare(
           "UPDATE proposals SET status=?,accepted_path=? WHERE id=? AND status=? AND body=?",
         )
-        .run(
-          String(state),
-          note.metadata.kb_accepted_path
-            ? String(note.metadata.kb_accepted_path)
-            : null,
-          row.id,
-          row.status,
-          row.body,
-        );
+        .run(nextState, nextAcceptedPath, row.id, row.status, row.body);
     }
-    const subsequent = state === "pending" ? this.revisionsAfter(row.id) : {};
+    const subsequent =
+      state === "pending"
+        ? precomputedRevisions
+          ? (precomputedRevisions.get(row.id) ?? {})
+          : this.revisionsAfter(row.id)
+        : {};
     const stored = JSON.parse(row.body);
     const markdown = parseMarkdown(note.content).body;
     const converted =
@@ -1279,18 +1290,46 @@ export class Processing {
   } {
     const next = this.vault.db
       .prepare(
-        "SELECT p.id FROM proposals p JOIN jobs j ON p.job_id=j.id WHERE json_extract(j.snapshot,'$.codexFollowUp.proposalId')=? AND p.status<>'rejected' ORDER BY p.rowid DESC LIMIT 1",
+        "SELECT p.id FROM proposals p JOIN jobs j ON p.job_id=j.id WHERE instr(j.snapshot,'codexFollowUp')>0 AND json_extract(j.snapshot,'$.codexFollowUp.proposalId')=? AND p.status<>'rejected' ORDER BY p.rowid DESC LIMIT 1",
       )
       .get(id) as { id: string } | undefined;
     const active = this.vault.db
       .prepare(
-        "SELECT 1 FROM jobs WHERE json_extract(snapshot,'$.codexFollowUp.proposalId')=? AND COALESCE(json_extract(snapshot,'$.codexFollowUp.mode'),'revision')='revision' AND state IN ('queued','running') LIMIT 1",
+        "SELECT 1 FROM jobs WHERE instr(snapshot,'codexFollowUp')>0 AND json_extract(snapshot,'$.codexFollowUp.proposalId')=? AND COALESCE(json_extract(snapshot,'$.codexFollowUp.mode'),'revision')='revision' AND state IN ('queued','running') LIMIT 1",
       )
       .get(id);
     return {
       ...(next ? { supersededBy: next.id } : {}),
       ...(active ? { revising: true } : {}),
     };
+  }
+  private allRevisionsAfter(): Map<
+    string,
+    { supersededBy?: string; revising?: boolean }
+  > {
+    const map = new Map<
+      string,
+      { supersededBy?: string; revising?: boolean }
+    >();
+    const supersededRows = this.vault.db
+      .prepare(
+        "SELECT json_extract(j.snapshot,'$.codexFollowUp.proposalId') AS base_id, p.id FROM proposals p JOIN jobs j ON p.job_id=j.id WHERE instr(j.snapshot,'codexFollowUp')>0 AND p.status<>'rejected' ORDER BY p.rowid ASC",
+      )
+      .all() as { base_id: string | null; id: string }[];
+    for (const r of supersededRows) {
+      if (!r.base_id) continue;
+      map.set(r.base_id, { ...(map.get(r.base_id) ?? {}), supersededBy: r.id });
+    }
+    const activeRows = this.vault.db
+      .prepare(
+        "SELECT DISTINCT json_extract(snapshot,'$.codexFollowUp.proposalId') AS base_id FROM jobs WHERE instr(snapshot,'codexFollowUp')>0 AND COALESCE(json_extract(snapshot,'$.codexFollowUp.mode'),'revision')='revision' AND state IN ('queued','running')",
+      )
+      .all() as { base_id: string | null }[];
+    for (const r of activeRows) {
+      if (!r.base_id) continue;
+      map.set(r.base_id, { ...(map.get(r.base_id) ?? {}), revising: true });
+    }
+    return map;
   }
   private assertCurrentDraft(proposal: Proposal) {
     if (proposal.supersededBy)
@@ -1306,13 +1345,14 @@ export class Processing {
     return this.proposal(r);
   }
   proposals() {
-    return (
-      this.vault.db
-        .prepare("SELECT * FROM proposals ORDER BY rowid DESC")
-        .all() as any[]
-    ).map((r) => {
+    const rows = this.vault.db
+      .prepare("SELECT * FROM proposals ORDER BY rowid DESC")
+      .all() as any[];
+    if (!rows.length) return [];
+    const revisions = this.allRevisionsAfter();
+    return rows.map((r) => {
       try {
-        return this.proposal(r);
+        return this.proposal(r, revisions);
       } catch {
         return {
           ...JSON.parse(r.body),
@@ -1322,7 +1362,7 @@ export class Processing {
           path: r.path,
           draftHash: "",
           unavailable: "草稿文件暂不可读，记录保留；请等待文件可用后再审核。",
-          ...this.revisionsAfter(r.id),
+          ...(revisions.get(r.id) ?? {}),
         } as Proposal;
       }
     });
@@ -1561,7 +1601,11 @@ export class Processing {
       );
     const relocate =
       !intent && p.action === "create"
-        ? createLinkRewriter(p.path, target, this.vault.linkPaths())
+        ? createLinkRewriter(
+            p.path,
+            target,
+            this.vault.linkPaths({ fresh: true }),
+          )
         : undefined;
     const children = !intent
       ? prepareChildNotes(

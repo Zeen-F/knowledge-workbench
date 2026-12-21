@@ -50,6 +50,7 @@ const MAX_TOTAL_IMAGE_BYTES = 32 * 1024 * 1024;
 const IMAGE_EXT = /\.(png|jpe?g|webp)$/i;
 const PREVIEW_TTL_MS = 5 * 60 * 1000;
 const MAX_PREVIEWS = 60;
+const PROGRESS_FLUSH_MS = 600;
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -309,6 +310,13 @@ export class NoteChatService {
   private workspacesDir: string;
   private previews = new Map<string, StoredPreview>();
   private running = new Map<string, AbortController>();
+  private sessionCache = new Map<string, NoteChatSession>();
+  private summaryIndex = new Map<
+    string,
+    { sig: string | null; summary: NoteChatSessionSummary }
+  >();
+  private pendingFlushes = new Map<string, ReturnType<typeof setTimeout>>();
+  private lastFlushedAt = new Map<string, number>();
   private closing = false;
   private runners: NoteChatRunners;
 
@@ -338,6 +346,29 @@ export class NoteChatService {
     return path.join(this.sessionsDir, `${id}.json`);
   }
 
+  private fileSig(file: string): string | null {
+    try {
+      const stat = fs.statSync(file);
+      return `${stat.size}:${stat.mtimeMs}`;
+    } catch {
+      return null;
+    }
+  }
+
+  private summarize(session: NoteChatSession): NoteChatSessionSummary {
+    const last = session.turns.at(-1);
+    return {
+      id: session.id,
+      notePath: session.notePath,
+      noteTitle: session.noteTitle,
+      title: session.title,
+      createdAt: session.createdAt,
+      updatedAt: session.updatedAt,
+      turnCount: session.turns.length,
+      active: Boolean(last && ACTIVE_STATUSES.has(last.status)),
+    };
+  }
+
   private readSessionFile(file: string): NoteChatSession | null {
     try {
       const parsed = JSON.parse(readUtf8(file)) as NoteChatSession;
@@ -356,16 +387,73 @@ export class NoteChatService {
           }
         }
       }
-      if (changed) this.saveSession(parsed);
+      if (changed) {
+        this.saveSession(parsed);
+      } else {
+        this.sessionCache.set(parsed.id, parsed);
+        this.summaryIndex.set(parsed.id, {
+          sig: this.fileSig(file),
+          summary: this.summarize(parsed),
+        });
+      }
       return parsed;
     } catch {
       return null;
     }
   }
 
-  private saveSession(session: NoteChatSession) {
+  private clearPendingFlush(id: string) {
+    const timer = this.pendingFlushes.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      this.pendingFlushes.delete(id);
+    }
+  }
+
+  private flushSessionToDisk(session: NoteChatSession) {
+    this.clearPendingFlush(session.id);
+    const file = this.sessionFile(session.id);
+    atomicWrite(file, JSON.stringify(session, null, 2));
+    this.lastFlushedAt.set(session.id, Date.now());
+    this.sessionCache.set(session.id, session);
+    this.summaryIndex.set(session.id, {
+      sig: this.fileSig(file),
+      summary: this.summarize(session),
+    });
+  }
+
+  private saveSession(session: NoteChatSession, immediate = true) {
     session.updatedAt = new Date().toISOString();
-    atomicWrite(this.sessionFile(session.id), JSON.stringify(session, null, 2));
+    this.sessionCache.set(session.id, session);
+    const prevSig = this.summaryIndex.get(session.id)?.sig ?? null;
+    this.summaryIndex.set(session.id, {
+      sig: prevSig,
+      summary: this.summarize(session),
+    });
+    if (immediate) {
+      this.flushSessionToDisk(session);
+      return;
+    }
+    const elapsed = Date.now() - (this.lastFlushedAt.get(session.id) || 0);
+    if (elapsed >= PROGRESS_FLUSH_MS) {
+      this.flushSessionToDisk(session);
+      return;
+    }
+    if (!this.pendingFlushes.has(session.id)) {
+      const timer = setTimeout(() => {
+        this.pendingFlushes.delete(session.id);
+        const latest = this.sessionCache.get(session.id);
+        if (latest) {
+          try {
+            this.flushSessionToDisk(latest);
+          } catch {
+            // Ignore persistence errors if session was removed during shutdown.
+          }
+        }
+      }, PROGRESS_FLUSH_MS - elapsed);
+      timer.unref?.();
+      this.pendingFlushes.set(session.id, timer);
+    }
   }
 
   private prunePreviews() {
@@ -537,28 +625,54 @@ export class NoteChatService {
   listSessions(notePath: string): NoteChatSessionSummary[] {
     if (!fs.existsSync(this.sessionsDir)) return [];
     const results: NoteChatSessionSummary[] = [];
+    const seenIds = new Set<string>();
     for (const file of fs.readdirSync(this.sessionsDir)) {
       if (!file.endsWith(".json")) continue;
-      const session = this.readSessionFile(path.join(this.sessionsDir, file));
+      const id = file.slice(0, -5);
+      seenIds.add(id);
+      const indexed = this.summaryIndex.get(id);
+      if (indexed && (this.running.has(id) || this.pendingFlushes.has(id))) {
+        if (indexed.summary.notePath === notePath)
+          results.push({ ...indexed.summary });
+        continue;
+      }
+      const fullPath = path.join(this.sessionsDir, file);
+      const sig = this.fileSig(fullPath);
+      if (indexed && sig && indexed.sig === sig) {
+        if (indexed.summary.notePath === notePath)
+          results.push({ ...indexed.summary });
+        continue;
+      }
+      const session = this.readSessionFile(fullPath);
       if (!session || session.notePath !== notePath) continue;
-      const last = session.turns.at(-1);
-      results.push({
-        id: session.id,
-        notePath: session.notePath,
-        noteTitle: session.noteTitle,
-        title: session.title,
-        createdAt: session.createdAt,
-        updatedAt: session.updatedAt,
-        turnCount: session.turns.length,
-        active: Boolean(last && ACTIVE_STATUSES.has(last.status)),
-      });
+      results.push(this.summarize(session));
+    }
+    for (const id of [...this.summaryIndex.keys()]) {
+      if (!seenIds.has(id) && !this.running.has(id)) {
+        this.summaryIndex.delete(id);
+        this.sessionCache.delete(id);
+        this.lastFlushedAt.delete(id);
+      }
     }
     return results.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
   getSession(id: string): NoteChatSession {
     const file = this.sessionFile(id);
-    if (!fs.existsSync(file)) throw new AppError("未找到该对话会话", 404);
+    const cached = this.sessionCache.get(id);
+    if (cached && (this.running.has(id) || this.pendingFlushes.has(id))) {
+      return structuredClone(cached);
+    }
+    const sig = this.fileSig(file);
+    if (!sig) {
+      this.sessionCache.delete(id);
+      this.summaryIndex.delete(id);
+      this.lastFlushedAt.delete(id);
+      throw new AppError("未找到该对话会话", 404);
+    }
+    if (cached && this.summaryIndex.get(id)?.sig === sig) {
+      return structuredClone(cached);
+    }
     const session = this.readSessionFile(file);
     if (!session) throw new AppError("对话记录损坏或无法读取", 500);
     return structuredClone(session);
@@ -584,6 +698,10 @@ export class NoteChatService {
   deleteSession(id: string) {
     if (this.running.has(id))
       throw new AppError("当前对话正在回答，请先停止后再删除。", 409);
+    this.clearPendingFlush(id);
+    this.sessionCache.delete(id);
+    this.summaryIndex.delete(id);
+    this.lastFlushedAt.delete(id);
     const file = this.sessionFile(id);
     if (fs.existsSync(file)) fs.rmSync(file, { force: true });
     const ws = path.join(this.workspacesDir, id);
@@ -721,16 +839,18 @@ export class NoteChatService {
 
     const mutateTurn = (
       fn: (current: NoteChatSession, currentTurn: NoteChatTurn) => void,
+      immediate = true,
     ) => {
       try {
-        const latest = this.getSession(sessionId);
+        const latest =
+          this.sessionCache.get(sessionId) ?? this.getSession(sessionId);
         const target = latest.turns.find(
           (t) => t.requestId === input.requestId,
         );
         if (!target) return;
         fn(latest, target);
         target.updatedAt = new Date().toISOString();
-        this.saveSession(latest);
+        this.saveSession(latest, immediate);
       } catch {
         // Ignore persistence errors if session was removed during shutdown.
       }
@@ -772,7 +892,7 @@ export class NoteChatService {
               ) {
                 currentTurn.status = "running";
               }
-            });
+            }, false);
           },
           onRetry: (retrying) => {
             mutateTurn((_current, currentTurn) => {
@@ -832,6 +952,17 @@ export class NoteChatService {
     const deadline = Date.now() + 3000;
     while (this.running.size && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 30));
+    }
+    for (const id of [...this.pendingFlushes.keys()]) {
+      const latest = this.sessionCache.get(id);
+      this.clearPendingFlush(id);
+      if (latest) {
+        try {
+          this.flushSessionToDisk(latest);
+        } catch {
+          // Ignore persistence errors if session was removed during shutdown.
+        }
+      }
     }
     void this.closing;
   }
