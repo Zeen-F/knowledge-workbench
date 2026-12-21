@@ -1,21 +1,19 @@
 import { Router } from "express";
-import fs from "node:fs";
-import path from "node:path";
 import { z } from "zod";
-import { codexOptionsSchema } from "../../shared/codex-options.ts";
 import {
   hashSchema,
   normalizeTheme,
   providerSchema,
   themeInputSchema,
   type AiGuidanceSummary,
+  type LocalAiEngine,
 } from "../../shared/contracts.ts";
 import {
   GENERAL_PROFILE,
   researchSelectionSchema,
 } from "../../shared/research-profiles.ts";
-import { antigravityCliStatusAndCatalog } from "../antigravity-cli.ts";
-import { AppError, atomicWrite } from "../files.ts";
+import { readRuntimeGuide } from "../ai-sandbox.ts";
+import { AppError } from "../files.ts";
 import { callProvider, validateProvider } from "../provider.ts";
 import type { ApiContext } from "./context.ts";
 
@@ -51,53 +49,24 @@ export function createIntegrationsRouter(getCtx: () => ApiContext) {
     });
   });
 
-  router.get("/settings/codex-cli", async (req, res) => {
-    const ctx = getCtx();
-    const refresh = req.query.refresh === "1";
-    const status = ctx.desktop ? await ctx.cliStatus(refresh) : "unavailable";
-    const catalog =
-      status === "ready" && req.query.catalog === "1"
-        ? await ctx.cliCatalog(refresh)
-        : undefined;
-    res.json({ status, catalog, defaults: ctx.readCodexDefaults() });
-  });
-  router.put("/settings/codex-cli", (req, res) => {
-    const ctx = getCtx();
-    if (!ctx.desktop)
-      throw new AppError("请在桌面工作台保存 Codex CLI 默认配置", 409);
-    const defaults = codexOptionsSchema.parse(req.body);
-    atomicWrite(ctx.codexDefaultsPath, JSON.stringify(defaults));
-    res.json(defaults);
-  });
-  router.get("/settings/antigravity-cli", async (req, res) => {
-    const ctx = getCtx();
-    if (!ctx.desktop) {
-      res.json({
-        status: "unavailable",
-        defaults: ctx.readAntigravityDefaults(),
+  for (const engine of ["codex-cli", "antigravity-cli"] as LocalAiEngine[]) {
+    router.get(`/settings/${engine}`, async (req, res) => {
+      const adapter = getCtx().aiEngines[engine];
+      const result = await adapter.getStatusAndCatalog({
+        refresh: req.query.refresh === "1",
+        catalog: req.query.catalog === "1",
       });
-      return;
-    }
-    const result = await antigravityCliStatusAndCatalog(
-      req.query.refresh === "1",
-    );
-    res.json({
-      status: result.status,
-      catalog:
-        result.status === "ready" && req.query.catalog === "1"
-          ? result.catalog
-          : undefined,
-      defaults: ctx.readAntigravityDefaults(),
+      res.json({
+        status: result.status,
+        catalog: result.catalog,
+        defaults: adapter.readDefaults(),
+      });
     });
-  });
-  router.put("/settings/antigravity-cli", (req, res) => {
-    const ctx = getCtx();
-    if (!ctx.desktop)
-      throw new AppError("请在桌面工作台保存 Antigravity CLI 默认配置", 409);
-    const defaults = codexOptionsSchema.parse(req.body);
-    atomicWrite(ctx.antigravityDefaultsPath, JSON.stringify(defaults));
-    res.json(defaults);
-  });
+    router.put(`/settings/${engine}`, (req, res) => {
+      const adapter = getCtx().aiEngines[engine];
+      res.json(adapter.saveDefaults(req.body));
+    });
+  }
 
   router.put("/settings/provider", async (req, res) => {
     const ctx = getCtx();
@@ -132,17 +101,9 @@ export function createIntegrationsRouter(getCtx: () => ApiContext) {
     res.json({ theme });
   });
   router.get("/ai/guidance", (_req, res) => {
-    const runtimeDir =
-      typeof __dirname === "string"
-        ? __dirname
-        : path.join(process.cwd(), "server");
-    const guideFile = path.join(
-      runtimeDir,
-      "../desktop/codex-workspace/AGENTS.md",
-    );
     let agentsGuide = "";
     try {
-      agentsGuide = fs.readFileSync(guideFile, "utf8");
+      agentsGuide = readRuntimeGuide();
     } catch {
       agentsGuide = "未能读取运行时 AGENTS 指导文件。";
     }

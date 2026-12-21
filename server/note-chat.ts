@@ -317,6 +317,7 @@ export class NoteChatService {
   >();
   private pendingFlushes = new Map<string, ReturnType<typeof setTimeout>>();
   private lastFlushedAt = new Map<string, number>();
+  private listeners = new Set<(session: NoteChatSession) => void>();
   private closing = false;
   private runners: NoteChatRunners;
 
@@ -339,6 +340,23 @@ export class NoteChatService {
     return Boolean(
       this.runners["codex-cli"] || this.runners["antigravity-cli"],
     );
+  }
+  onChange(listener: (session: NoteChatSession) => void) {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+  private notifyChange(session: NoteChatSession) {
+    if (!this.listeners.size) return;
+    const snapshot = structuredClone(session);
+    for (const listener of [...this.listeners]) {
+      try {
+        listener(snapshot);
+      } catch {
+        // Isolate subscriber errors from turn persistence.
+      }
+    }
   }
 
   private sessionFile(id: string) {
@@ -432,13 +450,16 @@ export class NoteChatService {
     });
     if (immediate) {
       this.flushSessionToDisk(session);
+      this.notifyChange(session);
       return;
     }
     const elapsed = Date.now() - (this.lastFlushedAt.get(session.id) || 0);
     if (elapsed >= PROGRESS_FLUSH_MS) {
       this.flushSessionToDisk(session);
+      this.notifyChange(session);
       return;
     }
+    this.notifyChange(session);
     if (!this.pendingFlushes.has(session.id)) {
       const timer = setTimeout(() => {
         this.pendingFlushes.delete(session.id);

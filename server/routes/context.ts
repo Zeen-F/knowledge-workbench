@@ -1,8 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { hashSchema, relativePathSchema } from "../../shared/contracts.ts";
-import type { CodexCatalog, CodexOptions } from "../../shared/codex-options.ts";
-import type { CodexCliStatus, Provider } from "../../shared/contracts.ts";
+import type { Provider } from "../../shared/contracts.ts";
+import type { LocalAiRegistry } from "../ai-engines.ts";
 import type { Captures } from "../capture.ts";
 import { validateSafeSvg } from "../files.ts";
 import { paperdeskBody } from "../markdown.ts";
@@ -36,12 +36,7 @@ export type ApiContext = {
   authorized: (candidate: string | undefined) => boolean;
   scanBackground: () => void;
   getProvider: () => Promise<Provider>;
-  cliStatus: (refresh?: boolean) => Promise<CodexCliStatus>;
-  cliCatalog: (refresh?: boolean) => Promise<CodexCatalog | undefined>;
-  codexDefaultsPath: string;
-  antigravityDefaultsPath: string;
-  readCodexDefaults: () => CodexOptions | undefined;
-  readAntigravityDefaults: () => CodexOptions | undefined;
+  aiEngines: LocalAiRegistry;
 };
 
 export async function saveNote(

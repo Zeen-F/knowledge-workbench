@@ -93,6 +93,7 @@ import {
   sessionGeneration,
   nativeAction,
 } from "./client";
+import { subscribeServerEvent } from "./events";
 import { Editor, type ChildNoteAnchor, type EditorHandle } from "./Editor";
 import { SourceReview } from "./SourceReview";
 import {
@@ -461,6 +462,9 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
     const timer = setInterval(() => {
       if (!loadingLists.current) void refresh().catch(() => {});
     }, 5000);
+    const offWorkspaceEvent = subscribeServerEvent("workspace", () => {
+      if (!loadingLists.current) void refresh().catch(() => {});
+    });
     const reconnect = () =>
       void refreshLists(true).catch((e) => notify(e.message, true));
     window.addEventListener("online", reconnect);
@@ -502,6 +506,7 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
     window.addEventListener("keydown", key);
     return () => {
       clearInterval(timer);
+      offWorkspaceEvent();
       refreshGeneration.current++;
       openGeneration.current++;
       window.removeEventListener("online", reconnect);

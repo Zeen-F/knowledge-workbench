@@ -12,7 +12,12 @@ import {
   type ReasoningEffort,
 } from "../shared/codex-options.ts";
 import type { ResearchProfileSnapshot } from "../shared/research-profiles.ts";
-import { AppError, atomicWrite, readUtf8 } from "./files.ts";
+import { AppError } from "./files.ts";
+import {
+  buildCliDirectories,
+  prepareGuideWorkspace,
+  writeTempImages,
+} from "./ai-sandbox.ts";
 import { organizingInstructions, type ModelImages } from "./provider.ts";
 import type { ReviewConversation } from "./codex-review.ts";
 import { NOTE_CHAT_INSTRUCTIONS, type NoteChatRunner } from "./codex-cli.ts";
@@ -29,26 +34,20 @@ let cachedCatalog: {
 } | null = null;
 
 function agyDirectories() {
-  return [
-    ...new Set([
-      ...(process.env.PATH || "")
-        .split(path.delimiter)
-        .filter((entry) => path.isAbsolute(entry)),
-      path.join(os.homedir(), ".gemini", "bin"),
-      path.join(os.homedir(), ".local", "bin"),
-      ...(process.platform === "win32"
-        ? [
-            path.join(
-              process.env.LOCALAPPDATA ||
-                path.join(os.homedir(), "AppData/Local"),
-              "Programs",
-              "antigravity",
-              "bin",
-            ),
-          ]
-        : ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]),
-    ]),
-  ];
+  return buildCliDirectories([
+    path.join(os.homedir(), ".gemini", "bin"),
+    ...(process.platform === "win32"
+      ? [
+          path.join(
+            process.env.LOCALAPPDATA ||
+              path.join(os.homedir(), "AppData/Local"),
+            "Programs",
+            "antigravity",
+            "bin",
+          ),
+        ]
+      : []),
+  ]);
 }
 
 function agyEnvironment() {
@@ -283,17 +282,7 @@ async function runAntigravityTurn({
     if (batchFile || images.length > 0 || fullPrompt.length > inlineLimit) {
       tempDir = path.join(workspace, `.kwb-agy-${turnTag}`);
       fs.mkdirSync(tempDir, { recursive: true, mode: 0o700 });
-      imagePaths = images.map(({ data, mime }, index) => {
-        const extension =
-          mime === "image/jpeg"
-            ? "jpg"
-            : mime === "image/webp"
-              ? "webp"
-              : "png";
-        const imgPath = path.join(tempDir!, `image-${index + 1}.${extension}`);
-        fs.writeFileSync(imgPath, Buffer.from(data, "base64"), { mode: 0o600 });
-        return imgPath;
-      });
+      imagePaths = writeTempImages(tempDir, images);
       promptFile = path.join(tempDir, "prompt.txt");
       fs.writeFileSync(promptFile, fullPrompt, {
         encoding: "utf8",
@@ -550,15 +539,7 @@ export async function callAntigravityCli(
     : undefined;
   const workspace = conversation?.workspace || tempWorkspace!;
   try {
-    const runtimeDir =
-      typeof __dirname === "string"
-        ? __dirname
-        : path.join(process.cwd(), "server");
-    fs.mkdirSync(workspace, { recursive: true, mode: 0o700 });
-    const guide = readUtf8(
-      path.join(runtimeDir, "../desktop/codex-workspace/AGENTS.md"),
-    );
-    atomicWrite(path.join(workspace, "AGENTS.md"), guide);
+    const guide = prepareGuideWorkspace(workspace);
     const instruction = organizingInstructions(profile);
     const fullPrompt = `${guide}\n\n${instruction}\n\n${prompt}`;
     return await runAntigravityTurn({

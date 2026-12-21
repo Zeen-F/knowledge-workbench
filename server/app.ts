@@ -20,24 +20,10 @@ import { Processing } from "./processing.ts";
 import { Paperdesk } from "./paperdesk.ts";
 import { SourceComparison } from "./source-comparison.ts";
 import { sendProviderRequest, validateProvider } from "./provider.ts";
-import {
-  callCodexCli,
-  callCodexComparison,
-  recentDiscovery,
-  callCodexNoteChat,
-  codexCliCatalog,
-  codexCliStatus,
-  type NoteChatRunner,
-} from "./codex-cli.ts";
-import {
-  callAntigravityCli,
-  callAntigravityNoteChat,
-} from "./antigravity-cli.ts";
+import { callCodexComparison, type NoteChatRunner } from "./codex-cli.ts";
+import { createLocalAiRegistry } from "./ai-engines.ts";
+import { WorkspaceEventBus } from "./events.ts";
 import { NoteChatService } from "./note-chat.ts";
-import {
-  codexOptionsSchema,
-  type CodexOptions,
-} from "../shared/codex-options.ts";
 import { RecoveryStore } from "./recovery.ts";
 import { SERVICE_FEATURES } from "../shared/recovery.ts";
 import type { ApiContext } from "./routes/context.ts";
@@ -67,28 +53,12 @@ export async function startService(options: ServiceOptions) {
       ? digest(fs.realpathSync(options.vaultDir))
       : null;
   const dataDir = path.join(options.dataDir, "vaults", vaultId || "unbound");
-  const codexDefaultsPath = path.join(
-    options.dataDir,
-    "codex-cli-defaults.json",
-  );
-  const antigravityDefaultsPath = path.join(
-    options.dataDir,
-    "antigravity-cli-defaults.json",
-  );
-  const readCliDefaults = (filePath: string): CodexOptions | undefined => {
-    if (!options.desktop) return;
-    try {
-      return codexOptionsSchema.parse(
-        JSON.parse(fs.readFileSync(filePath, "utf8")),
-      );
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-      throw error;
-    }
-  };
-  const readCodexDefaults = () => readCliDefaults(codexDefaultsPath);
-  const readAntigravityDefaults = () =>
-    readCliDefaults(antigravityDefaultsPath);
+  const aiEngines = createLocalAiRegistry({
+    dataDir: options.dataDir,
+    desktop: Boolean(options.desktop),
+  });
+  const codexEngine = aiEngines["codex-cli"];
+  const agyEngine = aiEngines["antigravity-cli"];
   const db = options.vaultDir ? openDatabase(dataDir) : null;
   const vault =
     options.vaultDir && db ? new Vault(options.vaultDir, dataDir, db) : null;
@@ -112,11 +82,6 @@ export async function startService(options: ServiceOptions) {
       throw new AppError("此运行方式不能解密密钥，请使用桌面应用");
     return { ...config, apiKey: await options.decrypt(config.secret) };
   };
-  const cliStatus = recentDiscovery(codexCliStatus, (v) => v === "ready");
-  const cliCatalog = recentDiscovery(
-    codexCliCatalog,
-    (v) => !!v?.models.length,
-  );
   const comparison =
     captures &&
     options.desktop &&
@@ -143,9 +108,11 @@ export async function startService(options: ServiceOptions) {
               },
             };
           }
-          const configured = readCodexDefaults();
+          const configured = codexEngine.readDefaults();
           const model =
-            configured?.model || (await cliCatalog())?.defaults.model;
+            configured?.model ||
+            (await codexEngine.getStatusAndCatalog({ catalog: true })).catalog
+              ?.defaults.model;
           if (!model)
             throw new AppError("请在设置中选择 Codex 默认模型后再核对", 409);
           const config = { ...configured, model, fast: false };
@@ -163,7 +130,7 @@ export async function startService(options: ServiceOptions) {
                 () => {
                   if (
                     JSON.stringify(configured) !==
-                    JSON.stringify(readCodexDefaults())
+                    JSON.stringify(codexEngine.readDefaults())
                   )
                     throw new AppError("模型设置已变化，请重新预览", 409);
                   check();
@@ -178,10 +145,10 @@ export async function startService(options: ServiceOptions) {
           vault,
           captures,
           getProvider,
-          options.desktop ? callCodexCli : undefined,
-          readCodexDefaults,
-          options.desktop ? callAntigravityCli : undefined,
-          readAntigravityDefaults,
+          codexEngine.runBatch,
+          codexEngine.readDefaults,
+          agyEngine.runBatch,
+          agyEngine.readDefaults,
         )
       : null;
   const noteChat = vault
@@ -191,12 +158,16 @@ export async function startService(options: ServiceOptions) {
         options.noteChatRunner ??
           (options.desktop
             ? {
-                "codex-cli": callCodexNoteChat,
-                "antigravity-cli": callAntigravityNoteChat,
+                "codex-cli": codexEngine.runNoteChat,
+                "antigravity-cli": agyEngine.runNoteChat,
               }
             : undefined),
       )
     : null;
+  const events = new WorkspaceEventBus();
+  const stopNoteChatEvents = noteChat?.onChange((session) => {
+    events.emit("note-chat", { sessionId: session.id, session });
+  });
   const recoveryIssues = vault?.recoverMoves() || [];
   if (vault) {
     vault.scan();
@@ -207,6 +178,15 @@ export async function startService(options: ServiceOptions) {
     captures && process.env.KWB_FULL_LIST_REFRESH !== "1"
       ? workspaceChanges(captures)
       : null;
+  let lastBroadcastRevision = "";
+  function broadcastWorkspaceIfChanged() {
+    if (!revisions || !events.clientCount) return;
+    const current = revisions();
+    const key = `${current.instance}:${current.sequence}`;
+    if (key === lastBroadcastRevision) return;
+    lastBroadcastRevision = key;
+    events.emit("workspace", { revisions: current });
+  }
   function scanBackground() {
     if (!vault || !captures || !processing) return;
     try {
@@ -226,6 +206,7 @@ export async function startService(options: ServiceOptions) {
     } catch {
       vault.warnings.push("本轮交换包检查未完成，将自动重试。");
     }
+    broadcastWorkspaceIfChanged();
   }
   const app = express();
   app.disable("x-powered-by");
@@ -346,9 +327,21 @@ export async function startService(options: ServiceOptions) {
     }
     res.json(await options.desktop(body.action, body.taskId));
   });
-  app.use("/api", (_req, _res, next) => {
+  app.use("/api", (req, res, next) => {
     if (!vault) throw new AppError("请先打开知识库", 409, "NO_VAULT");
+    if (["POST", "PUT", "DELETE"].includes(req.method)) {
+      res.on("finish", () => {
+        if (res.statusCode < 400) broadcastWorkspaceIfChanged();
+      });
+    }
     next();
+  });
+  app.get("/api/events", (_req, res) => {
+    if (revisions && !lastBroadcastRevision) {
+      const initial = revisions();
+      lastBroadcastRevision = `${initial.instance}:${initial.sequence}`;
+    }
+    events.subscribe(res);
   });
 
   const apiContext: ApiContext | null =
@@ -368,12 +361,7 @@ export async function startService(options: ServiceOptions) {
           authorized,
           scanBackground,
           getProvider,
-          cliStatus,
-          cliCatalog,
-          codexDefaultsPath,
-          antigravityDefaultsPath,
-          readCodexDefaults,
-          readAntigravityDefaults,
+          aiEngines,
         }
       : null;
   const getCtx = (): ApiContext => {
@@ -452,6 +440,8 @@ export async function startService(options: ServiceOptions) {
     vaultId,
     async close() {
       if (timer) clearInterval(timer);
+      stopNoteChatEvents?.();
+      events.close();
       comparison?.close();
       await noteChat?.close();
       for (const controller of processing?.running.values() || [])

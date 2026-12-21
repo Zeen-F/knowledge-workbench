@@ -12,22 +12,17 @@ import {
   type CodexOptions,
 } from "../shared/codex-options.ts";
 import type { ResearchProfileSnapshot } from "../shared/research-profiles.ts";
-import { AppError, atomicWrite, readUtf8 } from "./files.ts";
+import { AppError, readUtf8 } from "./files.ts";
+import {
+  buildCliDirectories,
+  prepareGuideWorkspace,
+  writeTempImages,
+} from "./ai-sandbox.ts";
 import { organizingInstructions, type ModelImages } from "./provider.ts";
 import { runCodexReview, type ReviewConversation } from "./codex-review.ts";
 
 function cliDirectories() {
-  return [
-    ...new Set([
-      ...(process.env.PATH || "")
-        .split(path.delimiter)
-        .filter((entry) => path.isAbsolute(entry)),
-      path.join(os.homedir(), ".local", "bin"),
-      ...(process.platform === "win32"
-        ? []
-        : ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]),
-    ]),
-  ];
+  return buildCliDirectories();
 }
 function cliEnvironment() {
   // Desktop API configuration must not redirect the user's CLI account.
@@ -326,23 +321,9 @@ export async function callCodexCli(
   const workspace = conversation?.workspace || directory;
   const output = path.join(directory, "response.txt");
   try {
-    const runtimeDir =
-      typeof __dirname === "string"
-        ? __dirname
-        : path.join(process.cwd(), "server");
-    fs.mkdirSync(workspace, { recursive: true, mode: 0o700 });
-    const guide = readUtf8(
-      path.join(runtimeDir, "../desktop/codex-workspace/AGENTS.md"),
-    );
-    atomicWrite(path.join(workspace, "AGENTS.md"), guide);
+    const guide = prepareGuideWorkspace(workspace);
     const instruction = organizingInstructions(profile);
-    const imagePaths = images.map(({ data, mime }, index) => {
-      const extension =
-        mime === "image/jpeg" ? "jpg" : mime === "image/webp" ? "webp" : "png";
-      const image = path.join(directory, `image-${index + 1}.${extension}`);
-      fs.writeFileSync(image, Buffer.from(data, "base64"), { mode: 0o600 });
-      return image;
-    });
+    const imagePaths = writeTempImages(directory, images);
     if (conversation?.live)
       return await runCodexReview(
         executable,
@@ -482,19 +463,7 @@ export const callCodexNoteChat: NoteChatRunner = async ({
     ? fs.mkdtempSync(path.join(os.tmpdir(), "kwb-note-chat-img-"))
     : undefined;
   try {
-    const imagePaths = imageDir
-      ? images.map(({ data, mime }, index) => {
-          const extension =
-            mime === "image/jpeg"
-              ? "jpg"
-              : mime === "image/webp"
-                ? "webp"
-                : "png";
-          const image = path.join(imageDir, `image-${index + 1}.${extension}`);
-          fs.writeFileSync(image, Buffer.from(data, "base64"), { mode: 0o600 });
-          return image;
-        })
-      : [];
+    const imagePaths = imageDir ? writeTempImages(imageDir, images) : [];
     return await runCodexReview(
       executable,
       cliEnvironment(),
