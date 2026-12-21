@@ -9,13 +9,21 @@ import { interactiveAttachmentName } from "../shared/interactive-attachments";
 import { noteOutline } from "../shared/note-outline";
 import { NoteTree } from "./NoteTree";
 import { NoteOptimization } from "./NoteOptimization";
-import { NoteSidebarChat } from "./NoteSidebarChat";
+import { RightContextRail } from "./RightContextRail";
+import {
+  AttachmentPreviewModal,
+  FolderDeleteModal,
+  ManualLinkModal,
+  NoteDeleteModal,
+  NoteHistoryModal,
+  NoteMoveModal,
+  TitleEditModal,
+} from "./WorkspaceModals";
 import type { NoteChatSelection } from "../shared/note-chat";
 import { NoteColorMenu } from "./NoteColorMenu";
 import { NewNoteDialog, type NewNoteInput } from "./NewNoteDialog";
 import { ImportNoteDialog, type ImportNoteItem } from "./ImportNoteDialog";
 import { NewFolderDialog } from "./NewFolderDialog";
-import { FolderOptions } from "./FolderOptions";
 import {
   inFolder,
   noteFolder,
@@ -30,7 +38,6 @@ import { CommandPalette } from "./CommandPalette";
 import { primaryModifier } from "./platform";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowLeft,
   ArrowUpRight,
   Bold,
   Check,
@@ -83,7 +90,6 @@ import {
   fileData,
   openExternal,
   openResolvedExternal,
-  shortDate,
   sessionGeneration,
   nativeAction,
 } from "./client";
@@ -94,11 +100,11 @@ import {
   type WorkspaceStatus,
 } from "../shared/workspace-refresh";
 import { CollectionInbox } from "./CollectionInbox";
-import { Diff, Modal, Review, Settings } from "./Panels";
+import { Review, Settings } from "./Panels";
 import { useNoteEditors } from "./use-note-editors";
 import type { EditorTab } from "./note-editors";
 import { NoteConflictDialog } from "./NoteConflictDialog";
-import { assetUrl, resolvePath } from "./markdown";
+import { resolvePath } from "./markdown";
 
 type MovePreview = {
   changes: { path: string; before: string; after: string }[];
@@ -2026,383 +2032,48 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
                   </section>
                 )}
                 {right && !splitPath && (
-                  <aside
-                    className={`context-panel${contextTab === "ai" ? " ai-mode" : ""}`}
-                  >
-                    <div
-                      className="context-tabs-header"
-                      role="tablist"
-                      aria-label="知识上下文视图"
-                    >
-                      {(
-                        [
-                          ["outline", "脉络"],
-                          ["links", "连接"],
-                          ["ai", "AI"],
-                        ] as const
-                      ).map(([key, label]) => (
-                        <button
-                          key={key}
-                          type="button"
-                          role="tab"
-                          aria-selected={contextTab === key}
-                          onClick={() => setContextTab(key)}
-                        >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
-                    <div
-                      className={`context-body${contextTab === "ai" ? " ai-mode" : ""}`}
-                    >
-                      {contextTab !== "ai" &&
-                        relations?.outgoing?.some(
-                          (link: any) => link.kind === "interactive",
-                        ) && (
-                          <section className="interactive-companion-section">
-                            <h3>配套离线互动演示</h3>
-                            {relations.outgoing
-                              .filter(
-                                (link: any) => link.kind === "interactive",
-                              )
-                              .map((link: any, i: number) => (
-                                <button
-                                  key={i}
-                                  className="related-link interactive-companion-btn"
-                                  onClick={() =>
-                                    void followLink(link.to_ref, link.label)
-                                  }
-                                >
-                                  {link.label || link.to_ref}
-                                </button>
-                              ))}
-                          </section>
-                        )}
-                      {contextTab === "outline" && (
-                        <>
-                          <div className="note-properties">
-                            <span>
-                              {t.note.parentPath
-                                ? "推导子笔记"
-                                : t.note.owner === "paperdesk"
-                                  ? "文献阅读笔记"
-                                  : "知识笔记"}
-                            </span>
-                            <span>
-                              {t.note.status === "canonical"
-                                ? "Canonical"
-                                : t.note.status === "working"
-                                  ? "持续完善"
-                                  : t.note.status}
-                            </span>
-                          </div>
-                          <section>
-                            <h3>目录</h3>
-                            {outline.length ? (
-                              outline.map(({ title, level, offset }) => (
-                                <button
-                                  className="outline-link"
-                                  key={offset}
-                                  style={{ paddingLeft: (level - 2) * 10 }}
-                                  onClick={() => {
-                                    editor.current?.goTo(offset);
-                                  }}
-                                >
-                                  {title}
-                                </button>
-                              ))
-                            ) : (
-                              <p>使用二级、三级标题自动生成目录。</p>
-                            )}
-                          </section>
-                          {notes.some((n) => n.parentPath === t.note.path) && (
-                            <section>
-                              <h3>推导子笔记</h3>
-                              {notes
-                                .filter((n) => n.parentPath === t.note.path)
-                                .map((child) => (
-                                  <div
-                                    key={child.path}
-                                    className="note-row-wrap"
-                                  >
-                                    <button
-                                      className="related-link"
-                                      onClick={() => void openNote(child.path)}
-                                    >
-                                      ↳ {child.title}
-                                    </button>
-                                    <button
-                                      type="button"
-                                      className="note-split-trigger"
-                                      style={{ opacity: 1 }}
-                                      onClick={() =>
-                                        void openSplitNote(child.path)
-                                      }
-                                    >
-                                      分屏
-                                    </button>
-                                  </div>
-                                ))}
-                            </section>
-                          )}
-                        </>
-                      )}
-                      {contextTab === "links" && (
-                        <>
-                          {Boolean(t.note.metadata.kb_source) && (
-                            <section>
-                              <h3>材料来源</h3>
-                              <p>
-                                {(t.note.metadata.kb_source as any).paperdesk
-                                  ? `${(t.note.metadata.kb_source as any).paperdesk.title} · PDF 第 ${(t.note.metadata.kb_source as any).paperdesk.page} 页`
-                                  : String(
-                                      (t.note.metadata.kb_source as any).kind,
-                                    )}
-                              </p>
-                              {(t.note.metadata.kb_source as any).paperdesk && (
-                                <button
-                                  className="secondary"
-                                  onClick={() => {
-                                    const source = t.note.metadata
-                                      .kb_source as any;
-                                    void openResolvedExternal(
-                                      async () =>
-                                        (
-                                          await api(
-                                            "GET",
-                                            `/paperdesk/source?sourceId=${encodeURIComponent(source.id)}`,
-                                          )
-                                        ).url,
-                                    ).catch((e) => notify(e.message, true));
-                                  }}
-                                >
-                                  回到纸间原页
-                                  <ArrowUpRight size={13} />
-                                </button>
-                              )}
-                              {(t.note.metadata.kb_source as any).kind ===
-                                "pdf" &&
-                                (t.note.metadata.kb_source as any)
-                                  .assetPath && (
-                                  <div className="pdf-source-actions">
-                                    <button
-                                      type="button"
-                                      className="secondary"
-                                      onClick={() => {
-                                        const source = t.note.metadata
-                                          .kb_source as any;
-                                        setAttachment({
-                                          label:
-                                            source.document?.originalName ||
-                                            source.title ||
-                                            "原始 PDF",
-                                          assetPath: source.assetPath,
-                                          isPdf: true,
-                                        });
-                                      }}
-                                    >
-                                      预览原 PDF
-                                    </button>
-                                    {window.workbench?.openAsset && (
-                                      <button
-                                        type="button"
-                                        className="text-button"
-                                        onClick={() =>
-                                          void window.workbench!.openAsset!(
-                                            (t.note.metadata.kb_source as any)
-                                              .assetPath,
-                                          )
-                                        }
-                                      >
-                                        系统打开
-                                      </button>
-                                    )}
-                                  </div>
-                                )}
-                            </section>
-                          )}
-                          <section>
-                            <div className="sidebar-section-header">
-                              <h3>相关笔记与附件</h3>
-                              {t.note.owner !== "paperdesk" && (
-                                <>
-                                  <input
-                                    ref={pdfCiteInput}
-                                    type="file"
-                                    multiple
-                                    accept=".pdf,application/pdf"
-                                    hidden
-                                    onChange={(e) => {
-                                      void importAndCitePdf([
-                                        ...(e.target.files || []),
-                                      ]);
-                                      e.target.value = "";
-                                    }}
-                                  />
-                                  <button
-                                    type="button"
-                                    className="text-button"
-                                    disabled={importingPdfCite}
-                                    onClick={() =>
-                                      pdfCiteInput.current?.click()
-                                    }
-                                  >
-                                    {importingPdfCite
-                                      ? "导入中…"
-                                      : "+ 引用 PDF"}
-                                  </button>
-                                </>
-                              )}
-                            </div>
-                            {relations?.outgoing?.length ? (
-                              relations.outgoing
-                                .slice(0, 12)
-                                .map((link: any, i: number) => (
-                                  <button
-                                    key={i}
-                                    className="related-link"
-                                    title={
-                                      link.sha256
-                                        ? `SHA-256: ${link.sha256}`
-                                        : link.to_ref
-                                    }
-                                    onClick={() => {
-                                      if (link.kind === "asset")
-                                        setAttachment(link);
-                                      else if (link.kind === "interactive")
-                                        void followLink(
-                                          link.to_ref,
-                                          link.label,
-                                        );
-                                      else if (link.resolved)
-                                        void openNote(link.to_ref);
-                                      else {
-                                        setQuery(link.to_ref);
-                                        notify("已按链接内容查找笔记");
-                                      }
-                                    }}
-                                  >
-                                    <Link2 size={12} />
-                                    {link.label || link.to_ref}
-                                  </button>
-                                ))
-                            ) : (
-                              <p>用 [[笔记标题]] 连接已有理解。</p>
-                            )}
-                          </section>
-                          <section>
-                            <h3>被哪些笔记引用</h3>
-                            {relations?.incoming?.length ? (
-                              relations.incoming.map((link: any, i: number) => (
-                                <button
-                                  key={i}
-                                  className="related-link"
-                                  onClick={() => void openNote(link.from_path)}
-                                >
-                                  <ArrowLeft size={12} />
-                                  {notes.find((n) => n.path === link.from_path)
-                                    ?.title || link.from_path}
-                                </button>
-                              ))
-                            ) : (
-                              <p>新的反向连接会出现在这里。</p>
-                            )}
-                          </section>
-                        </>
-                      )}
-                      {contextTab === "ai" && (
-                        <NoteSidebarChat
-                          vaultId={status.vault.id}
-                          note={t.note}
-                          selection={editorSelection}
-                          relatedNotesList={[
-                            ...new Map<string, { path: string; title: string }>(
-                              [
-                                ...(relations?.outgoing || [])
-                                  .filter(
-                                    (link: any) =>
-                                      link.kind === "note" && link.resolved,
-                                  )
-                                  .map(
-                                    (
-                                      link: any,
-                                    ): [
-                                      string,
-                                      { path: string; title: string },
-                                    ] => {
-                                      const matched = notes.find(
-                                        (n) => n.path === link.to_ref,
-                                      );
-                                      return [
-                                        link.to_ref,
-                                        {
-                                          path: link.to_ref,
-                                          title:
-                                            matched?.title ||
-                                            link.label ||
-                                            link.to_ref,
-                                        },
-                                      ];
-                                    },
-                                  ),
-                                ...(relations?.incoming || []).map(
-                                  (
-                                    link: any,
-                                  ): [
-                                    string,
-                                    { path: string; title: string },
-                                  ] => {
-                                    const matched = notes.find(
-                                      (n) => n.path === link.from_path,
-                                    );
-                                    return [
-                                      link.from_path,
-                                      {
-                                        path: link.from_path,
-                                        title: matched?.title || link.from_path,
-                                      },
-                                    ];
-                                  },
-                                ),
-                              ].filter(([refPath]) => refPath !== t.note.path),
-                            ).values(),
-                          ]}
-                          enabled={Boolean(
-                            status?.capabilities?.noteChat ??
-                              status?.capabilities?.codexCli ??
-                              status?.capabilities?.antigravityCli,
-                          )}
-                          canOptimize={Boolean(
-                            status?.capabilities?.noteOptimization &&
-                              t.note.owner !== "paperdesk",
-                          )}
-                          capabilities={status?.capabilities || {}}
-                          onBeforeSend={async () => {
-                            const currentTab = editors.get(active);
-                            if (
-                              currentTab?.dirty &&
-                              currentTab.status !== "conflict"
-                            ) {
-                              await editors.flush(active);
-                            }
-                          }}
-                          onInsertAtCursor={(text) => {
-                            editor.current?.insertAtCursor(text);
-                            notify("已插入到笔记当前位置");
-                          }}
-                          onAppendToNote={(text) => {
-                            editor.current?.append(text);
-                            notify("已追加到笔记末尾");
-                          }}
-                          onConvertToOptimize={(instruction) => {
-                            setOptimizeInstruction(instruction);
-                            setOptimizing(t.note);
-                          }}
-                          notify={notify}
-                        />
-                      )}
-                    </div>
-                  </aside>
+                  <RightContextRail
+                    contextTab={contextTab}
+                    onSelectTab={setContextTab}
+                    vaultId={status.vault.id}
+                    capabilities={status?.capabilities || {}}
+                    note={t.note}
+                    notes={notes}
+                    outline={outline}
+                    relations={relations}
+                    editorSelection={editorSelection}
+                    importingPdfCite={importingPdfCite}
+                    pdfCiteInput={pdfCiteInput}
+                    onGoToOffset={(offset) => editor.current?.goTo(offset)}
+                    onOpenNote={(path) => void openNote(path)}
+                    onOpenSplitNote={(path) => void openSplitNote(path)}
+                    onFollowLink={(href, label) => void followLink(href, label)}
+                    onSetAttachment={setAttachment}
+                    onSetQuery={setQuery}
+                    onImportPdfCite={(files) => void importAndCitePdf(files)}
+                    onBeforeChatSend={async () => {
+                      const currentTab = editors.get(active);
+                      if (
+                        currentTab?.dirty &&
+                        currentTab.status !== "conflict"
+                      ) {
+                        await editors.flush(active);
+                      }
+                    }}
+                    onInsertAtCursor={(text) => {
+                      editor.current?.insertAtCursor(text);
+                      notify("已插入到笔记当前位置");
+                    }}
+                    onAppendToNote={(text) => {
+                      editor.current?.append(text);
+                      notify("已追加到笔记末尾");
+                    }}
+                    onConvertToOptimize={(instruction) => {
+                      setOptimizeInstruction(instruction);
+                      setOptimizing(t.note);
+                    }}
+                    notify={notify}
+                  />
                 )}
               </div>
             )}
@@ -2451,55 +2122,10 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
         />
       )}
       {attachment && (
-        <Modal
-          title={attachment.label}
-          wide={Boolean(attachment.isPdf)}
+        <AttachmentPreviewModal
+          attachment={attachment}
           onClose={() => setAttachment(null)}
-        >
-          {attachment.isPdf ? (
-            <>
-              <iframe
-                className="pdf-preview-frame"
-                title={attachment.label}
-                src={
-                  assetUrl(attachment.assetPath) +
-                  (attachment.page ? `#page=${attachment.page}` : "")
-                }
-              />
-              <footer className="modal-footer">
-                {window.workbench?.openAsset && (
-                  <button
-                    type="button"
-                    className="secondary"
-                    onClick={() =>
-                      void window.workbench!.openAsset!(attachment.assetPath)
-                    }
-                  >
-                    系统打开
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="primary"
-                  onClick={() => setAttachment(null)}
-                >
-                  关闭
-                </button>
-              </footer>
-            </>
-          ) : (
-            <>
-              <img
-                src={assetUrl(attachment.assetPath)}
-                alt={attachment.label}
-                style={{ maxWidth: "100%" }}
-              />
-              <p style={{ overflowWrap: "anywhere" }}>
-                SHA-256: {attachment.sha256}
-              </p>
-            </>
-          )}
-        </Modal>
+        />
       )}
       {creation && (
         <NewNoteDialog
@@ -2583,34 +2209,13 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
         />
       )}
       {folderDeleting && (
-        <Modal
-          title="删除文件夹"
-          onClose={() => {
-            if (!folderActionPending) setFolderDeleting(null);
-          }}
-        >
-          <p>
-            将「{workspaceLabel(folderDeleting.path, folders.root)}」和其中的{" "}
-            {folderDeleting.files}{" "}
-            个文件移到知识库回收站。子文件夹会一起移入，你可以撤销删除。
-          </p>
-          <footer className="modal-footer">
-            <button
-              className="secondary"
-              disabled={folderActionPending}
-              onClick={() => setFolderDeleting(null)}
-            >
-              取消
-            </button>
-            <button
-              className="primary note-delete-confirm"
-              disabled={folderActionPending}
-              onClick={() => void trashFolder()}
-            >
-              {folderActionPending ? "正在移动…" : "移到回收站"}
-            </button>
-          </footer>
-        </Modal>
+        <FolderDeleteModal
+          folderDeleting={folderDeleting}
+          foldersRoot={folders.root}
+          pending={folderActionPending}
+          onCancel={() => setFolderDeleting(null)}
+          onConfirm={() => void trashFolder()}
+        />
       )}
       {optimizing && (
         <NoteOptimization
@@ -2640,45 +2245,13 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
         />
       )}
       {history && (
-        <Modal title="历史版本" wide onClose={() => setHistory(null)}>
-          {history.length ? (
-            <div className="history-grid">
-              <div>
-                {history.map((h) => (
-                  <button
-                    key={h.id}
-                    className={h.id === historyItem?.id ? "active" : ""}
-                    onClick={() => setHistoryItem(h)}
-                  >
-                    {shortDate(h.savedAt)}
-                    <small>
-                      {h.reason === "move"
-                        ? "移动前"
-                        : h.reason === "paperdesk"
-                          ? "纸间正文"
-                          : "保存前"}
-                    </small>
-                  </button>
-                ))}
-              </div>
-              <pre>{historyItem?.content}</pre>
-            </div>
-          ) : (
-            <p className="muted">编辑并保存后，修改前的版本会出现在这里。</p>
-          )}
-          <footer className="modal-footer">
-            <button className="secondary" onClick={() => setHistory(null)}>
-              返回
-            </button>
-            <button
-              className="primary"
-              disabled={!historyItem}
-              onClick={() => void restoreHistory()}
-            >
-              恢复选中版本
-            </button>
-          </footer>
-        </Modal>
+        <NoteHistoryModal
+          history={history}
+          historyItem={historyItem}
+          onSelect={setHistoryItem}
+          onClose={() => setHistory(null)}
+          onRestore={() => void restoreHistory()}
+        />
       )}
       {conflict && (
         <NoteConflictDialog
@@ -2689,188 +2262,43 @@ function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
         />
       )}
       {manualLink && (
-        <Modal
-          title="复制笔记链接"
-          initialFocus='input[name="note-link"]'
+        <ManualLinkModal
+          manualLink={manualLink}
           onClose={() => setManualLink("")}
-        >
-          <label>
-            笔记链接
-            <input
-              name="note-link"
-              value={manualLink}
-              readOnly
-              onFocus={(event) => event.currentTarget.select()}
-            />
-          </label>
-        </Modal>
+        />
       )}
       {deleting && (
-        <Modal
-          title="删除笔记"
-          onClose={() => {
-            if (!noteActionPending) setDeleting(null);
-          }}
-        >
-          <p className="note-delete-description">
-            将「{deleting.title}」移到知识库回收站？你可以撤销删除。
-          </p>
-          <p className="muted note-delete-description">{deleting.path}</p>
-          <footer className="modal-footer">
-            <button
-              className="secondary"
-              disabled={noteActionPending}
-              onClick={() => setDeleting(null)}
-            >
-              取消
-            </button>
-            <button
-              className="primary note-delete-confirm"
-              disabled={noteActionPending}
-              onClick={() => void trashNote()}
-            >
-              {noteActionPending ? "正在移到回收站…" : "移到回收站"}
-            </button>
-          </footer>
-        </Modal>
+        <NoteDeleteModal
+          deleting={deleting}
+          pending={noteActionPending}
+          onCancel={() => setDeleting(null)}
+          onConfirm={() => void trashNote()}
+        />
       )}
       {titleEdit && (
-        <Modal
-          title="修改笔记标题"
-          initialFocus='input[name="note-title"]'
-          onClose={() => {
-            if (!noteActionPending) setTitleEdit(null);
-          }}
-        >
-          <form
-            onSubmit={(event) => {
-              event.preventDefault();
-              void saveTitle();
-            }}
-          >
-            <label>
-              新标题
-              <input
-                name="note-title"
-                value={titleEdit.value}
-                maxLength={200}
-                required
-                readOnly={noteActionPending}
-                onFocus={(e) => e.currentTarget.select()}
-                onChange={(e) =>
-                  setTitleEdit({ ...titleEdit, value: e.target.value })
-                }
-              />
-            </label>
-            <footer className="modal-footer">
-              <button
-                type="button"
-                className="secondary"
-                disabled={noteActionPending}
-                onClick={() => setTitleEdit(null)}
-              >
-                取消
-              </button>
-              <button
-                type="submit"
-                className="primary"
-                disabled={
-                  noteActionPending ||
-                  !titleEdit.value.trim() ||
-                  titleEdit.value.trim() === titleEdit.note.title
-                }
-              >
-                {noteActionPending ? "正在保存…" : "保存标题"}
-              </button>
-            </footer>
-          </form>
-        </Modal>
+        <TitleEditModal
+          titleEdit={titleEdit}
+          pending={noteActionPending}
+          onChange={(value) => setTitleEdit({ ...titleEdit, value })}
+          onCancel={() => setTitleEdit(null)}
+          onSubmit={() => void saveTitle()}
+        />
       )}
       {moving && (
-        <Modal
-          title="重命名或移动笔记"
-          wide
-          onClose={() => {
-            if (!noteActionPending) setMoving(null);
+        <NoteMoveModal
+          moving={moving}
+          movePath={movePath}
+          movePreview={movePreview}
+          folders={folders}
+          scopedVault={Boolean(status?.vault?.scopePath)}
+          pending={noteActionPending}
+          onChangePath={(nextPath) => {
+            setMovePath(nextPath);
+            setMovePreview(null);
           }}
-        >
-          {status?.vault?.scopePath && (
-            <p className="muted">
-              当前只更新所选子文件夹内的链接。如需同时更新其他目录的引用，请先打开整个知识库。
-            </p>
-          )}
-          <label>
-            目标文件夹
-            <select
-              value={
-                [folders.root, ...folders.folders].includes(
-                  noteFolder(movePath),
-                )
-                  ? noteFolder(movePath)
-                  : ""
-              }
-              disabled={noteActionPending}
-              onChange={(event) => {
-                if (!event.target.value) return;
-                setMovePath(
-                  event.target.value +
-                    "/" +
-                    movePath.slice(movePath.lastIndexOf("/") + 1),
-                );
-                setMovePreview(null);
-              }}
-            >
-              <option value="" disabled>
-                选择工作台文件夹
-              </option>
-              <FolderOptions {...folders} />
-            </select>
-          </label>
-          <label>
-            知识库内的新位置
-            <input
-              value={movePath}
-              readOnly={noteActionPending}
-              onChange={(e) => {
-                setMovePath(e.target.value);
-                setMovePreview(null);
-              }}
-            />
-          </label>
-          {movePreview && (
-            <div className="move-preview">
-              <p>
-                将更新以下 {movePreview.changes.length} 篇笔记中的可解析链接：
-              </p>
-              {movePreview.changes.map((c) => (
-                <details key={c.path}>
-                  <summary>{c.path}</summary>
-                  <Diff before={c.before} after={c.after} />
-                </details>
-              ))}
-            </div>
-          )}
-          <footer className="modal-footer">
-            <button
-              className="secondary"
-              disabled={noteActionPending}
-              onClick={() => setMoving(null)}
-            >
-              返回
-            </button>
-            <button
-              className="primary"
-              disabled={
-                noteActionPending ||
-                !movePath.trim() ||
-                movePath === moving.path
-              }
-              onClick={() => void move(Boolean(movePreview))}
-            >
-              {movePreview ? "确认移动并更新链接" : "预览链接更新"}
-            </button>
-          </footer>
-        </Modal>
+          onCancel={() => setMoving(null)}
+          onSubmit={(apply) => void move(apply)}
+        />
       )}
       <CommandPalette
         open={paletteOpen}
