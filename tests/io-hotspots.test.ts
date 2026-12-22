@@ -146,7 +146,7 @@ test("Processing.proposals avoids redundant SQL writes, double file reads, and N
 
   // Each draft markdown file should be read once by vault.read, not twice.
   const draftReads = readSpy.mock.calls.filter((call) =>
-    String(call.arguments[0]).includes("/Drafts/"),
+    /[\\/]Drafts[\\/]/.test(String(call.arguments[0])),
   );
   assert.equal(draftReads.length, 8);
   prepareSpy.mock.restore();

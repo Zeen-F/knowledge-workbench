@@ -19,11 +19,17 @@ async function fixture(t: TestContext) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "kwb-refresh-"));
   const dir = path.join(root, "vault"),
     data = path.join(root, "profile");
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.mkdirSync(path.join(dir, ".obsidian"), { recursive: true });
   t.mock.timers.enable({ apis: ["setInterval"] });
-  const service = await startService({ vaultDir: dir, dataDir: data });
-  t.after(() => service.close());
+  let service: Awaited<ReturnType<typeof startService>> | undefined;
+  t.after(async () => {
+    try {
+      await service?.close();
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+  service = await startService({ vaultDir: dir, dataDir: data });
   const tick = () => t.mock.timers.tick(5000);
   const api = async <T>(route: string, body?: unknown): Promise<T> => {
     const response = await fetch(service.baseUrl + "/api" + route, {
