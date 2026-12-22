@@ -9,13 +9,21 @@ import { interactiveAttachmentName } from "../shared/interactive-attachments";
 import { noteOutline } from "../shared/note-outline";
 import { NoteTree } from "./NoteTree";
 import { NoteOptimization } from "./NoteOptimization";
-import { NoteSidebarChat } from "./NoteSidebarChat";
+import { RightContextRail } from "./RightContextRail";
+import {
+  AttachmentPreviewModal,
+  FolderDeleteModal,
+  ManualLinkModal,
+  NoteDeleteModal,
+  NoteHistoryModal,
+  NoteMoveModal,
+  TitleEditModal,
+} from "./WorkspaceModals";
 import type { NoteChatSelection } from "../shared/note-chat";
 import { NoteColorMenu } from "./NoteColorMenu";
 import { NewNoteDialog, type NewNoteInput } from "./NewNoteDialog";
 import { ImportNoteDialog, type ImportNoteItem } from "./ImportNoteDialog";
 import { NewFolderDialog } from "./NewFolderDialog";
-import { FolderOptions } from "./FolderOptions";
 import {
   inFolder,
   noteFolder,
@@ -30,7 +38,6 @@ import { CommandPalette } from "./CommandPalette";
 import { primaryModifier } from "./platform";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowLeft,
   ArrowUpRight,
   Bold,
   Check,
@@ -83,24 +90,23 @@ import {
   fileData,
   openExternal,
   openResolvedExternal,
-  shortDate,
+  sessionGeneration,
   nativeAction,
 } from "./client";
+import { subscribeServerEvent } from "./events";
 import { Editor, type ChildNoteAnchor, type EditorHandle } from "./Editor";
+import { SourceReview } from "./SourceReview";
+import {
+  readWorkspace,
+  type WorkspaceStatus,
+} from "../shared/workspace-refresh";
 import { CollectionInbox } from "./CollectionInbox";
-import { Diff, Modal, Review, Settings } from "./Panels";
-import { assetUrl, resolvePath } from "./markdown";
+import { Review, Settings } from "./Panels";
+import { useNoteEditors } from "./use-note-editors";
+import type { EditorTab } from "./note-editors";
+import { NoteConflictDialog } from "./NoteConflictDialog";
+import { resolvePath } from "./markdown";
 
-type Tab = {
-  note: Note;
-  content: string;
-  hash: string;
-  dirty: boolean;
-  generation: number;
-  status: "saved" | "saving" | "draft" | "error" | "conflict";
-  error?: string;
-  latest?: Note;
-};
 type MovePreview = {
   changes: { path: string; before: string; after: string }[];
 };
@@ -123,6 +129,16 @@ function editorLink(href: string): { target: string; style: LinkStyle } {
 }
 
 export default function App() {
+  const [session, setSession] = useState(0);
+  return (
+    <Workspace
+      key={session}
+      onVaultChanged={() => setSession((value) => value + 1)}
+    />
+  );
+}
+
+function Workspace({ onVaultChanged }: { onVaultChanged: () => void }) {
   const sidebar = useSidebarLayout();
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [splitPath, setSplitPath] = useState("");
@@ -215,7 +231,7 @@ export default function App() {
     } | null>(null),
     [history, setHistory] = useState<any[] | null>(null),
     [historyItem, setHistoryItem] = useState<any>(null),
-    [conflict, setConflict] = useState(false),
+    [conflict, setConflict] = useState<EditorTab | null>(null),
     [moving, setMoving] = useState<NoteSummary | null>(null),
     [movePath, setMovePath] = useState(""),
     [movePreview, setMovePreview] = useState<
@@ -235,12 +251,7 @@ export default function App() {
   const [manualLink, setManualLink] = useState("");
   const [attachment, setAttachment] = useState<any>(null);
   const [importingPdfCite, setImportingPdfCite] = useState(false);
-  const [, draw] = useState(0),
-    tabs = useRef<Record<string, Tab>>({}),
-    saves = useRef<Partial<Record<string, Promise<void>>>>({}),
-    draftWrites = useRef<Partial<Record<string, Promise<void>>>>({}),
-    timers = useRef<Record<string, ReturnType<typeof setTimeout>>>({}),
-    editor = useRef<EditorHandle>(null),
+  const editor = useRef<EditorHandle>(null),
     imageInput = useRef<HTMLInputElement>(null),
     pdfCiteInput = useRef<HTMLInputElement>(null),
     activeRef = useRef(active),
@@ -248,6 +259,14 @@ export default function App() {
     toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const openGeneration = useRef(0),
     refreshGeneration = useRef(0);
+  const applied = useRef<WorkspaceStatus | null>(null);
+  const appliedSession = useRef(0);
+  const loadingLists = useRef(0);
+  const [inboxChanges, setInboxChanges] = useState({
+    tasks: 0,
+    issues: 0,
+    captures: 0,
+  });
   const [referenceJump, setReferenceJump] = useState<{
     path: string;
     offset: number;
@@ -278,7 +297,6 @@ export default function App() {
   );
   activeRef.current = active;
   statusRef.current = status;
-  const render = () => draw((n) => n + 1);
   const notify = (text: string, error = false, undo?: () => Promise<void>) => {
     setToast({ text, error, undo });
     if (toastTimer.current) clearTimeout(toastTimer.current);
@@ -287,156 +305,117 @@ export default function App() {
       undo ? 15000 : error ? 10000 : 4500,
     );
   };
-  const localKey = (p: string) =>
-    `kwb-draft:${statusRef.current?.vault?.id}:${p}`;
-  const recordDraft = (p: string, t: Tab) => {
-    if (window.workbench?.panel) {
-      // Opaque MCP sandboxes may not provide localStorage. Persist recovery
-      // drafts through the local service, in order, before the final save.
-      const body = { path: p, content: t.content, expectedHash: t.hash };
-      const pending = (draftWrites.current[p] || Promise.resolve())
-        .catch(() => {})
-        .then(() => api("PUT", "/draft", body))
-        .then(() => {});
-      draftWrites.current[p] = pending;
-      void pending.catch((e) =>
-        notify("本机草稿保存失败，请保留此面板：" + e.message, true),
-      );
-      return;
-    }
-    try {
-      localStorage.setItem(
-        localKey(p),
-        JSON.stringify({
-          content: t.content,
-          baseHash: t.hash,
-          savedAt: new Date().toISOString(),
-        }),
-      );
-    } catch {
-      notify("浏览器草稿空间不可用，请立即保存并保留当前窗口。", true);
-    }
-  };
-  async function refresh() {
+  const editors = useNoteEditors(
+    () => statusRef.current.vault.id,
+    (message) => notify(message, true),
+  );
+  function refresh() {
+    return refreshLists(false);
+  }
+  async function refreshLists(force: boolean): Promise<void> {
     const generation = ++refreshGeneration.current;
-    const next = await api("GET", "/status");
-    if (generation !== refreshGeneration.current) return;
-    setStatus(next);
-    statusRef.current = next;
-    document.documentElement.dataset.theme = normalizeTheme(next.theme);
-    if (!next.vault) return;
-    const [n, c, j, p, f] = await Promise.all([
-      api<NoteSummary[]>("GET", "/notes"),
-      api<Capture[]>("GET", "/captures"),
-      api<Job[]>("GET", "/jobs"),
-      api<Proposal[]>("GET", "/proposals"),
-      api<NoteFolders>("GET", "/folders"),
-    ]);
-    if (generation !== refreshGeneration.current) return;
-    setNotes((previous) =>
-      JSON.stringify(previous) === JSON.stringify(n) ? previous : n,
-    );
-    setCaptures(c);
-    setJobs(j);
-    setProposals(p);
-    setFolders((previous) =>
-      previous.root === f.root &&
-      previous.folders.join("\n") === f.folders.join("\n")
-        ? previous
-        : f,
-    );
-    if (workspaceLibrary.current !== next.vault.id) {
-      workspaceLibrary.current = next.vault.id;
-      let saved = "";
-      try {
-        saved = localStorage.getItem(workspaceKey(next.vault.id)) || "";
-      } catch {}
-      setWorkspace(f.folders.includes(saved) ? saved : "");
-    }
-    for (const path of Object.keys(tabs.current)) {
-      const tab = tabs.current[path],
-        latest = n.find((x) => x.path === path);
-      if (!latest || latest.hash === tab.hash || saves.current[path]) continue;
-      try {
-        const version = tab.generation,
-          hash = tab.hash;
-        const remote = await api<Note>(
-          "GET",
-          "/note?path=" + encodeURIComponent(path),
-        );
-        if (
-          generation !== refreshGeneration.current ||
-          tabs.current[path] !== tab ||
-          tab.generation !== version ||
-          tab.hash !== hash ||
-          saves.current[path]
-        )
-          continue;
-        if (!tab.dirty) {
-          tab.note = remote;
-          tab.content =
-            remote.owner === "paperdesk" ? remote.body || "" : remote.content;
-          tab.hash = remote.hash;
-          tab.status = "saved";
-        } else {
-          tab.latest = remote;
-          tab.status = "conflict";
-          tab.error = "检测到外部修改，请核对后继续。";
-        }
-        render();
-      } catch {
-        /* A temporarily unavailable cloud file is not treated as deleted. */
+    loadingLists.current = generation;
+    if (force) applied.current = null;
+    try {
+      const next = await api("GET", "/status");
+      if (generation !== refreshGeneration.current) return;
+      const old = statusRef.current;
+      if (
+        old &&
+        (old.vault?.id !== next.vault?.id ||
+          old.vault?.scope !== next.vault?.scope)
+      ) {
+        // Drop vault-specific editors, pending requests and recovery keys together.
+        onVaultChanged();
+        return;
       }
+      const session = sessionGeneration();
+      const { updates, changed } = await readWorkspace(
+        session === appliedSession.current ? applied.current : null,
+        next,
+        <T,>(route: string) => api<T>("GET", route),
+      );
+      if (generation !== refreshGeneration.current) return;
+      if (sessionGeneration() !== session) {
+        // Avoid a retry loop if the service keeps replacing its session.
+        if (force) throw new Error("知识库连接不稳定，将在下次刷新时重试。");
+        return refreshLists(true);
+      }
+      if (JSON.stringify(old) !== JSON.stringify(next)) {
+        setStatus(next);
+        statusRef.current = next;
+        document.documentElement.dataset.theme = normalizeTheme(next.theme);
+      }
+      if (!next.vault) return;
+      applied.current = next;
+      appliedSession.current = session;
+      const {
+        notes: n,
+        captures: c,
+        jobs: j,
+        proposals: p,
+        folders: f,
+      } = updates;
+      if (n) {
+        setNotes((previous) =>
+          JSON.stringify(previous) === JSON.stringify(n) ? previous : n,
+        );
+      }
+      if (c) setCaptures(c);
+      if (j) setJobs(j);
+      if (p) setProposals(p);
+      if (f) {
+        setFolders((previous) =>
+          previous.root === f.root &&
+          previous.folders.join("\n") === f.folders.join("\n")
+            ? previous
+            : f,
+        );
+        if (workspaceLibrary.current !== next.vault.id) {
+          workspaceLibrary.current = next.vault.id;
+          let saved = "";
+          try {
+            saved = localStorage.getItem(workspaceKey(next.vault.id)) || "";
+          } catch {}
+          setWorkspace(f.folders.includes(saved) ? saved : "");
+        }
+      }
+      if (changed.has("tasks") || changed.has("issues") || c)
+        setInboxChanges((prev) => ({
+          tasks: prev.tasks + Number(changed.has("tasks")),
+          issues: prev.issues + Number(changed.has("issues")),
+          captures: prev.captures + Number(!!c),
+        }));
+      await editors.reconcile(
+        n,
+        () => generation === refreshGeneration.current,
+      );
+    } catch (error) {
+      if (generation !== refreshGeneration.current) return;
+      applied.current = null;
+      throw error;
+    } finally {
+      if (loadingLists.current === generation) loadingLists.current = 0;
     }
   }
   async function loadTabIfNeeded(path: string, generation?: number) {
-    if (tabs.current[path]) return true;
-    const note = await api<Note>(
-        "GET",
-        "/note?path=" + encodeURIComponent(path),
-      ),
-      original = note.owner === "paperdesk" ? note.body || "" : note.content;
-    if (generation !== undefined && generation !== openGeneration.current)
-      return false;
-    let draft = note.draft;
-    try {
-      const stored = localStorage.getItem(localKey(path));
-      if (stored) {
-        const candidate = JSON.parse(stored);
-        if (!draft || candidate.savedAt > draft.savedAt) draft = candidate;
-      }
-    } catch {}
-    const recovered = draft && draft.content !== original;
-    tabs.current[path] = {
-      note,
-      content: recovered ? draft!.content : original,
-      hash: recovered ? draft!.baseHash : note.hash,
-      dirty: Boolean(recovered),
-      generation: 0,
-      status: recovered
-        ? draft!.baseHash === note.hash
-          ? "draft"
-          : "conflict"
-        : "saved",
-      ...(recovered && draft!.baseHash !== note.hash
-        ? {
-            latest: note,
-            error: "恢复的草稿与当前文件版本不同，请核对差异。",
-          }
-        : {}),
-    };
+    if (editors.get(path)) return true;
+    const tab = await editors.open(
+      path,
+      () => generation === undefined || generation === openGeneration.current,
+    );
+    if (!tab) return false;
     setTabOrder((prev) => (prev.includes(path) ? prev : [...prev, path]));
-    if (recovered) notify("已恢复未提交草稿，请核对后保存。");
+    if (tab.dirty) notify("已恢复未提交草稿，请核对后保存。");
     return true;
   }
   async function openSplitNote(path: string) {
     if (inboxLeave.current && !(await inboxLeave.current())) return;
     try {
-      await loadTabIfNeeded(path);
+      if (!(await loadTabIfNeeded(path))) return;
       setSplitPath(path);
       setRight(false);
       setView("all");
-      render();
     } catch (e) {
       notify((e as Error).message, true);
     }
@@ -457,7 +436,7 @@ export default function App() {
     try {
       if (!(await loadTabIfNeeded(path, generation))) return;
       if (childPath) {
-        const references = noteBodyLinks(tabs.current[path].content).filter(
+        const references = noteBodyLinks(editors.get(path)!.content).filter(
           ({ target, style }) =>
             localLinkTarget(target, path, style) === childPath ||
             resolveIndexedLink(target, path, style) === childPath,
@@ -473,114 +452,31 @@ export default function App() {
       setView("all");
       setQuery("");
       setResults(null);
-      render();
     } catch (e) {
       if (generation === openGeneration.current)
         notify((e as Error).message, true);
     }
   }
-  function change(path: string, content: string) {
-    const t = tabs.current[path];
-    if (!t || t.content === content) return;
-    t.content = content;
-    t.dirty = true;
-    t.generation++;
-    if (t.status !== "conflict") t.status = "draft";
-    recordDraft(path, t);
-    render();
-    clearTimeout(timers.current[path]);
-    timers.current[path] = setTimeout(
-      () => void flushPath(path).catch(() => {}),
-      900,
-    );
-  }
-  async function flushPath(path: string): Promise<void> {
-    clearTimeout(timers.current[path]);
-    if (saves.current[path]) return saves.current[path];
-    const work = (async () => {
-      const t = tabs.current[path];
-      while (t?.dirty) {
-        if (t.status === "conflict") throw new Error("请先处理笔记修改冲突");
-        const generation = t.generation,
-          content = t.content,
-          hash = t.hash;
-        t.status = "saving";
-        render();
-        try {
-          await draftWrites.current[path]?.catch(() => {});
-          await api("PUT", "/draft", { path, content, expectedHash: hash });
-          const saved = await api<Note>("PUT", "/note", {
-            path,
-            content,
-            expectedHash: hash,
-          });
-          t.note = saved;
-          t.hash = saved.hash;
-          t.error = undefined;
-          if (t.generation === generation) {
-            t.dirty = false;
-            t.status = "saved";
-            try {
-              const local = localStorage.getItem(localKey(path));
-              if (local && JSON.parse(local).content === content)
-                localStorage.removeItem(localKey(path));
-            } catch {}
-          } else {
-            t.status = "draft";
-            recordDraft(path, t);
-          }
-          render();
-        } catch (error) {
-          const e = error as any;
-          t.status = e.code === "VERSION_CONFLICT" ? "conflict" : "error";
-          t.error = e.message;
-          if (t.status === "conflict")
-            try {
-              t.latest = await api<Note>(
-                "GET",
-                "/note?path=" + encodeURIComponent(path),
-              );
-            } catch {}
-          recordDraft(path, t);
-          render();
-          throw e;
-        }
-      }
-    })();
-    saves.current[path] = work;
-    try {
-      await work;
-    } finally {
-      delete saves.current[path];
-    }
-  }
-  async function flushAll() {
-    const outcomes = await Promise.allSettled(
-      Object.keys(tabs.current).map(flushPath),
-    );
-    const fail = outcomes.find((o) => o.status === "rejected") as
-      | PromiseRejectedResult
-      | undefined;
-    if (fail) throw fail.reason;
-  }
   useEffect(() => {
     void refresh().catch((e) => notify(e.message, true));
-    const timer = setInterval(() => void refresh().catch(() => {}), 5000);
-    const unregister = window.workbench?.onFlush(flushAll);
+    const timer = setInterval(() => {
+      if (!loadingLists.current) void refresh().catch(() => {});
+    }, 5000);
+    const offWorkspaceEvent = subscribeServerEvent("workspace", () => {
+      if (!loadingLists.current) void refresh().catch(() => {});
+    });
+    const reconnect = () =>
+      void refreshLists(true).catch((e) => notify(e.message, true));
+    window.addEventListener("online", reconnect);
     const captureOff = window.workbench?.onCapture(() => {
       void refresh();
       notify("截图已进入收集箱");
     });
-    const before = (e: BeforeUnloadEvent) => {
-      if (Object.values(tabs.current).some((t) => t.dirty)) {
-        e.preventDefault();
-        e.returnValue = "";
-      }
-    };
     const key = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
-        void flushAll()
+        void editors
+          .flushAll()
           .then(() => notify("已保存"))
           .catch((error) => notify(error.message, true));
       }
@@ -598,7 +494,7 @@ export default function App() {
       )
         return;
       resuming = true;
-      void api("POST", "/refresh")
+      void api("POST", "/refresh", { incremental: true })
         .then(() => refresh())
         .catch((error) => notify(error.message, true))
         .finally(() => {
@@ -607,17 +503,17 @@ export default function App() {
     };
     window.addEventListener("focus", resume);
     document.addEventListener("visibilitychange", resume);
-    window.addEventListener("beforeunload", before);
     window.addEventListener("keydown", key);
     return () => {
       clearInterval(timer);
-      unregister?.();
+      offWorkspaceEvent();
+      refreshGeneration.current++;
+      openGeneration.current++;
+      window.removeEventListener("online", reconnect);
       captureOff?.();
       window.removeEventListener("focus", resume);
       document.removeEventListener("visibilitychange", resume);
-      window.removeEventListener("beforeunload", before);
       window.removeEventListener("keydown", key);
-      for (const timer of Object.values(timers.current)) clearTimeout(timer);
     };
   }, []);
   useEffect(() => {
@@ -671,7 +567,7 @@ export default function App() {
   }
   async function switchWorkspace(folder: string) {
     try {
-      await flushAll();
+      await editors.flushAll();
       if (!(await navigate("all"))) return;
       selectWorkspace(folder);
       if (folder) setScope("workbench");
@@ -726,7 +622,7 @@ export default function App() {
       return;
     }
     try {
-      await flushAll();
+      await editors.flushAll();
       setFolderDeleting(
         await api<FolderTrashPreview>(
           "GET",
@@ -739,7 +635,7 @@ export default function App() {
   }
   async function renameFolder(name: string) {
     const from = folderRenaming;
-    await flushAll();
+    await editors.flushAll();
     const { path: to } = await api<{ path: string }>(
       "POST",
       "/folders/rename",
@@ -753,43 +649,18 @@ export default function App() {
       ...prior,
       folders: prior.folders.map(move).sort((a, b) => a.localeCompare(b, "zh")),
     }));
-    const previousActive = activeRef.current;
-    const keys = Object.keys(tabs.current).filter((key) => inFolder(key, from));
-    const results = await Promise.allSettled(
-      keys.map(async (key) => {
-        const path = move(key);
-        const note = await api<Note>(
-          "GET",
-          "/note?path=" + encodeURIComponent(path),
-        );
-        return { key, path, note };
-      }),
-    );
-    for (const key of keys) delete tabs.current[key];
-    for (const result of results) {
-      if (result.status !== "fulfilled") continue;
-      const { path, note } = result.value;
-      tabs.current[path] = {
-        note,
-        content: note.content,
-        hash: note.hash,
-        generation: 0,
-        dirty: false,
-        status: "saved",
-      };
-    }
-    setTabOrder((order) =>
-      order.map(move).filter((path) => Boolean(tabs.current[path])),
-    );
-    if (inFolder(previousActive, from))
-      setActive(tabs.current[move(previousActive)] ? move(previousActive) : "");
+    const { remap, incomplete } = await editors.relocate(move);
+    setTabOrder((order) => order.map(remap).filter(Boolean));
+    setActive(remap);
+    setSplitPath(remap);
     setReferenceJump(null);
     setResults(null);
     setFolderRenaming("");
     notify(
-      results.some((result) => result.status === "rejected")
-        ? "文件夹已改名，部分标签页需要从侧栏重新打开。"
+      incomplete
+        ? "文件夹已改名，部分标签页未能更新。请保留未保存的输入，从侧栏打开新路径核对。"
         : "文件夹已改名",
+      incomplete,
     );
     void refresh().catch((error) => notify(error.message, true));
   }
@@ -798,15 +669,18 @@ export default function App() {
     const { path, hash } = folderDeleting;
     setFolderActionPending(true);
     try {
-      await flushAll();
+      await editors.flushAll();
       const receipt = await api<DeletedFolder>("POST", "/folders/trash", {
         path,
         expectedHash: hash,
       });
       refreshGeneration.current++;
       openGeneration.current++;
-      for (const key of Object.keys(tabs.current)) {
-        if (inFolder(key, path)) removeTab(key);
+      for (const key of editors.paths()) {
+        if (inFolder(key, path)) {
+          editors.remove(key);
+          detachTab(key);
+        }
       }
       if (inFolder(workspace, path)) selectWorkspace("");
       setFolders((prior) => ({
@@ -881,7 +755,7 @@ export default function App() {
     );
   }
   function startCreateChild(path: string, anchor: ChildNoteAnchor) {
-    const tab = tabs.current[path];
+    const tab = editors.get(path);
     if (!tab || tab.note.owner === "paperdesk") return;
     setCreation({
       parent: { ...anchor, path, requestId: crypto.randomUUID() },
@@ -892,28 +766,26 @@ export default function App() {
     let note: Note;
     if (parent) {
       const { path, content, offset, placement, requestId } = parent;
-      const tab = tabs.current[path];
       const checkPosition = () => {
-        if (!tab || tabs.current[path] !== tab || tab.content !== content)
+        const current = editors.get(path);
+        if (!current || current.content !== content)
           throw new Error("父笔记已修改，请重新在正文选择插入位置。");
+        return current;
       };
       checkPosition();
-      await flushPath(path);
-      checkPosition();
+      await editors.flush(path);
+      const tab = checkPosition();
       const result = await api<ChildNoteResult>("POST", "/notes", {
         ...input,
         parent: { path, offset, placement, requestId, expectedHash: tab.hash },
       });
       note = result.child;
-      if (tabs.current[path] === tab && tab.content === content) {
-        if (activeRef.current === path && result.insertion)
-          editor.current?.applySavedInsertion(content, result.insertion);
-        tab.note = result.parent;
-        tab.hash = result.parent.hash;
-        tab.content = result.parent.content;
-        tab.status = "saved";
-        tab.generation++;
-      }
+      if (
+        editors.applySaved(tab, result.parent) &&
+        activeRef.current === path &&
+        result.insertion
+      )
+        editor.current?.applySavedInsertion(content, result.insertion);
     } else {
       note = await api<Note>("POST", "/notes", input);
       setScope("workbench");
@@ -925,8 +797,8 @@ export default function App() {
     void refresh().catch((e) => notify(e.message, true));
     await openNote(note.path);
   }
-  function removeTab(path: string) {
-    delete tabs.current[path];
+  function detachTab(path: string) {
+    setSplitPath((current) => (current === path ? "" : current));
     setTabOrder((prev) => {
       const next = prev.filter((p) => p !== path);
       if (activeRef.current === path) setActive(next.at(-1) || "");
@@ -935,8 +807,8 @@ export default function App() {
   }
   async function closeTab(path: string) {
     try {
-      await flushPath(path);
-      removeTab(path);
+      await editors.close(path);
+      detachTab(path);
     } catch (e) {
       notify("笔记尚未保存，标签页已保留：" + (e as Error).message, true);
     }
@@ -964,10 +836,11 @@ export default function App() {
         if (activeRef.current === targetPath && editor.current) {
           editor.current.insertAtCursor(snippet);
         } else {
-          const tab = tabs.current[targetPath];
-          if (tab) change(targetPath, tab.content + "\n\n" + snippet + "\n");
+          const tab = editors.get(targetPath);
+          if (tab)
+            editors.change(targetPath, tab.content + "\n\n" + snippet + "\n");
         }
-        await flushPath(targetPath);
+        await editors.flush(targetPath);
         await refresh();
         notify(`已导入并引用 ${citations.length} 份 PDF`);
       }
@@ -1068,7 +941,7 @@ export default function App() {
   async function showHistory() {
     if (!active) return;
     try {
-      await flushPath(active);
+      await editors.flush(active);
       const list = await api<any[]>(
         "GET",
         "/history?path=" + encodeURIComponent(active),
@@ -1082,37 +955,21 @@ export default function App() {
   async function restoreHistory() {
     if (!historyItem || !active) return;
     try {
-      const t = tabs.current[active],
-        saved = await api<Note>("POST", "/history/restore", {
-          path: active,
-          id: historyItem.id,
-          expectedHash: t.hash,
-        });
-      t.note = saved;
-      t.hash = saved.hash;
-      t.content =
-        saved.owner === "paperdesk" ? saved.body || "" : saved.content;
-      t.dirty = false;
-      t.status = "saved";
-      render();
+      await editors.flush(active);
+      const tab = editors.get(active);
+      if (!tab) return;
+      const saved = await api<Note>("POST", "/history/restore", {
+        path: active,
+        id: historyItem.id,
+        expectedHash: tab.hash,
+      });
+      editors.applySaved(tab, saved);
       setHistory(null);
       await refresh();
       notify("已恢复历史版本，恢复前的内容也已保留。");
     } catch (e) {
       notify((e as Error).message, true);
     }
-  }
-  async function flushNoteAction(path: string) {
-    if (!tabs.current[path]) {
-      let draft: string | null = null;
-      try {
-        draft = localStorage.getItem(localKey(path));
-      } catch {
-        // The embedded panel uses the recovery draft checked by the service.
-      }
-      if (draft) throw new Error("请先打开这篇笔记，处理未保存的草稿。");
-    }
-    await flushPath(path);
   }
   async function copyNoteLink(note: NoteSummary) {
     const stem = note.path.replace(/\.md$/i, "");
@@ -1129,16 +986,17 @@ export default function App() {
   async function trashNote() {
     if (!deleting || noteActionPending) return;
     const { path, hash } = deleting;
-    const dirty = tabs.current[path]?.dirty;
+    const dirty = editors.get(path)?.dirty;
     setNoteActionPending(true);
     try {
-      await flushNoteAction(path);
+      await editors.prepareAction(path);
       const receipt = await api<DeletedNote>("POST", "/note/trash", {
         path,
-        expectedHash: dirty ? (tabs.current[path]?.hash ?? hash) : hash,
+        expectedHash: dirty ? (editors.get(path)?.hash ?? hash) : hash,
       });
       openGeneration.current++;
-      removeTab(path);
+      editors.remove(path);
+      detachTab(path);
       setNotes((prev) => prev.filter((note) => note.path !== path));
       setResults((prev) => prev?.filter((note) => note.path !== path) ?? null);
       setDeleting(null);
@@ -1171,8 +1029,8 @@ export default function App() {
     if (!title || title === note.title) return;
     setNoteActionPending(true);
     try {
-      await flushNoteAction(path);
-      const tab = tabs.current[path];
+      await editors.prepareAction(path);
+      const tab = editors.get(path);
       if (tab && tab.note.title !== note.title)
         throw new Error("笔记标题已有变化，请重新打开标题窗口后再试。");
       const saved = await api<Note>("POST", "/note/title", {
@@ -1180,11 +1038,7 @@ export default function App() {
         title,
         expectedHash: tab?.hash ?? note.hash,
       });
-      if (tab) {
-        tab.note = saved;
-        tab.content = saved.content;
-        tab.hash = saved.hash;
-      }
+      if (tab) editors.applySaved(tab, saved);
       setTitleEdit(null);
       notify("标题已保存");
       void refresh().catch((e) => notify(e.message, true));
@@ -1207,8 +1061,8 @@ export default function App() {
     const to = movePath;
     setNoteActionPending(true);
     try {
-      await flushNoteAction(from);
-      const tab = tabs.current[from];
+      await editors.prepareAction(from);
+      const tab = editors.get(from);
       const hash = tab?.hash ?? moving.hash;
       if (!apply) {
         const preview = await api<MovePreview>("POST", "/note/move", {
@@ -1231,16 +1085,10 @@ export default function App() {
         apply: true,
       });
       if (tab) {
-        delete tabs.current[from];
-        tabs.current[note.path] = {
-          note,
-          content: note.content,
-          hash: note.hash,
-          dirty: false,
-          generation: 0,
-          status: "saved",
-        };
+        if (!editors.applySaved(tab, note))
+          throw new Error("笔记已移动，原标签页有新修改，请核对后再保存。");
         setTabOrder((order) => order.map((p) => (p === from ? note.path : p)));
+        setSplitPath((path) => (path === from ? note.path : path));
       }
       if (activeRef.current === from) {
         setActive(note.path);
@@ -1255,7 +1103,8 @@ export default function App() {
       setNoteActionPending(false);
     }
   }
-  const t = tabs.current[active],
+  const t = editors.get(active),
+    splitTab = editors.get(splitPath),
     pending = proposals.filter(
       (p) => p.status === "pending" && !p.supersededBy,
     ).length;
@@ -1331,7 +1180,8 @@ export default function App() {
             }
             onClick={() => {
               if (window.workbench)
-                void flushAll()
+                void editors
+                  .flushAll()
                   .then(() => window.workbench!.chooseVault())
                   .catch((e) => notify(e.message, true));
               else notify("切换知识库请使用桌面应用。");
@@ -1416,7 +1266,8 @@ export default function App() {
                   value={scope}
                   onChange={(event) => {
                     const next = event.target.value as "workbench" | "vault";
-                    void flushAll()
+                    void editors
+                      .flushAll()
                       .then(async () => {
                         if (!(await navigate("all"))) return;
                         setActive("");
@@ -1504,11 +1355,11 @@ export default function App() {
             onClick={() =>
               void api("POST", "/refresh")
                 .then(async (result) => {
-                  await refresh();
+                  await refreshLists(true);
                   const pending = result.imports?.pending?.length || 0;
                   notify(
                     pending
-                      ? `已重新读取知识库；${pending} 份纸间材料等待清单或原图完整同步`
+                      ? `${pending} 份 XiReader 材料需要处理，${result.imports.issues?.[0]?.reason || "请核对原包和附件"}`
                       : "已重新读取知识库",
                     pending > 0,
                   );
@@ -1530,7 +1381,7 @@ export default function App() {
             managedRoot={folders.root}
             folders={query ? [] : folders.folders}
             active={["inbox", "review"].includes(view) ? "" : active}
-            dirty={(p) => Boolean(tabs.current[p]?.dirty)}
+            dirty={(p) => Boolean(editors.get(p)?.dirty)}
             canOptimize={Boolean(status?.capabilities?.noteOptimization)}
             onOpen={(p) => void openNote(p)}
             onOpenSplit={(p) => void openSplitNote(p)}
@@ -1540,8 +1391,8 @@ export default function App() {
               else if (action === "move") startMove(note);
               else if (action === "copy-link") void copyNoteLink(note);
               else if (action === "optimize")
-                setOptimizing(tabs.current[note.path]?.note ?? note);
-              else setDeleting(tabs.current[note.path]?.note ?? note);
+                setOptimizing(editors.get(note.path)?.note ?? note);
+              else setDeleting(editors.get(note.path)?.note ?? note);
             }}
           />
           {!visible.length && (
@@ -1618,12 +1469,12 @@ export default function App() {
                       }}
                     >
                       <FileText size={12} />
-                      <span>{tabs.current[p]?.note.title}</span>
-                      {tabs.current[p]?.dirty && <b>•</b>}
+                      <span>{editors.get(p)?.note.title}</span>
+                      {editors.get(p)?.dirty && <b>•</b>}
                     </button>
                     <button
                       className="tab-close"
-                      aria-label={`关闭 ${tabs.current[p]?.note.title}`}
+                      aria-label={`关闭 ${editors.get(p)?.note.title}`}
                       onClick={() => void closeTab(p)}
                     >
                       <X size={11} />
@@ -1729,9 +1580,9 @@ export default function App() {
                           if (activeRef.current === destination)
                             editor.current?.insert("\n" + text + "\n");
                           else {
-                            const tab = tabs.current[destination];
+                            const tab = editors.get(destination);
                             if (tab)
-                              change(
+                              editors.change(
                                 destination,
                                 tab.content + "\n" + text + "\n",
                               );
@@ -1910,6 +1761,7 @@ export default function App() {
           </div>
         ) : view === "inbox" ? (
           <CollectionInbox
+            changes={inboxChanges}
             registerLeave={(guard) => {
               inboxLeave.current = guard;
             }}
@@ -1936,7 +1788,7 @@ export default function App() {
             folders={folders}
             workspace={activeWorkspace}
             onOpen={openNote}
-            saveTarget={flushNoteAction}
+            saveTarget={(path) => editors.prepareAction(path)}
             refresh={refresh}
             notify={notify}
           />
@@ -2029,13 +1881,40 @@ export default function App() {
                         ↗
                       </button>
                     )}
+                    {Boolean((t.note.metadata.kb_source as any)?.aiAnswer) && (
+                      <SourceReview
+                        key={t.note.id}
+                        answer
+                        id={t.note.id}
+                        hash={t.hash}
+                        dirty={t.dirty}
+                      />
+                    )}
+                    {Boolean((t.note.metadata.kb_source as any)?.paperdesk) && (
+                      <SourceReview
+                        key={t.note.id}
+                        id={t.note.id}
+                        hash={t.hash}
+                        dirty={t.dirty}
+                      />
+                    )}
                   </div>
                   {t.status === "conflict" && (
                     <div className="conflict-banner">
                       <span>
                         {t.error || "文件已有新修改，自动保存已暂停。"}
                       </span>
-                      <button onClick={() => setConflict(true)}>
+                      <button
+                        onClick={() => {
+                          void editors
+                            .review(t)
+                            .then((review) => {
+                              if (activeRef.current === active)
+                                setConflict(review);
+                            })
+                            .catch((e) => notify(e.message, true));
+                        }}
+                      >
                         核对差异
                       </button>
                     </div>
@@ -2045,9 +1924,9 @@ export default function App() {
                       <span>{t.error}</span>
                       <button
                         onClick={() =>
-                          void flushPath(active).catch((e) =>
-                            notify(e.message, true),
-                          )
+                          void editors
+                            .flush(active)
+                            .catch((e) => notify(e.message, true))
                         }
                       >
                         重试保存
@@ -2065,7 +1944,7 @@ export default function App() {
                     path={active}
                     content={t.content}
                     source={source}
-                    onChange={(content) => change(active, content)}
+                    onChange={(content) => editors.change(active, content)}
                     onSelectionChange={setEditorSelection}
                     onImages={insertImages}
                     onLink={followLink}
@@ -2101,7 +1980,8 @@ export default function App() {
                       <span className="status-divider">·</span>
                       <button
                         onClick={() =>
-                          void flushPath(active)
+                          void editors
+                            .flush(active)
                             .then(() => notify("已保存"))
                             .catch((e) => notify(e.message, true))
                         }
@@ -2111,7 +1991,7 @@ export default function App() {
                     </span>
                   </footer>
                 </section>
-                {splitPath && tabs.current[splitPath] && (
+                {splitPath && splitTab && (
                   <section
                     className="split-derivation-pane"
                     aria-label="分屏对照笔记"
@@ -2119,7 +1999,7 @@ export default function App() {
                     <header className="split-pane-header">
                       <div className="split-pane-title">
                         <Columns2 size={14} />
-                        <strong>{tabs.current[splitPath].note.title}</strong>
+                        <strong>{splitTab.note.title}</strong>
                       </div>
                       <div className="split-pane-actions">
                         <button
@@ -2147,9 +2027,9 @@ export default function App() {
                     <Editor
                       key={"split:" + splitPath}
                       path={splitPath}
-                      content={tabs.current[splitPath].content}
+                      content={splitTab.content}
                       source={false}
-                      onChange={(content) => change(splitPath, content)}
+                      onChange={(content) => editors.change(splitPath, content)}
                       onImages={insertImages}
                       onLink={followLink}
                       loadLinkPreview={loadLinkPreview}
@@ -2157,383 +2037,48 @@ export default function App() {
                   </section>
                 )}
                 {right && !splitPath && (
-                  <aside
-                    className={`context-panel${contextTab === "ai" ? " ai-mode" : ""}`}
-                  >
-                    <div
-                      className="context-tabs-header"
-                      role="tablist"
-                      aria-label="知识上下文视图"
-                    >
-                      {(
-                        [
-                          ["outline", "脉络"],
-                          ["links", "连接"],
-                          ["ai", "AI"],
-                        ] as const
-                      ).map(([key, label]) => (
-                        <button
-                          key={key}
-                          type="button"
-                          role="tab"
-                          aria-selected={contextTab === key}
-                          onClick={() => setContextTab(key)}
-                        >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
-                    <div
-                      className={`context-body${contextTab === "ai" ? " ai-mode" : ""}`}
-                    >
-                      {contextTab !== "ai" &&
-                        relations?.outgoing?.some(
-                          (link: any) => link.kind === "interactive",
-                        ) && (
-                          <section className="interactive-companion-section">
-                            <h3>配套离线互动演示</h3>
-                            {relations.outgoing
-                              .filter(
-                                (link: any) => link.kind === "interactive",
-                              )
-                              .map((link: any, i: number) => (
-                                <button
-                                  key={i}
-                                  className="related-link interactive-companion-btn"
-                                  onClick={() =>
-                                    void followLink(link.to_ref, link.label)
-                                  }
-                                >
-                                  {link.label || link.to_ref}
-                                </button>
-                              ))}
-                          </section>
-                        )}
-                      {contextTab === "outline" && (
-                        <>
-                          <div className="note-properties">
-                            <span>
-                              {t.note.parentPath
-                                ? "推导子笔记"
-                                : t.note.owner === "paperdesk"
-                                  ? "文献阅读笔记"
-                                  : "知识笔记"}
-                            </span>
-                            <span>
-                              {t.note.status === "canonical"
-                                ? "Canonical"
-                                : t.note.status === "working"
-                                  ? "持续完善"
-                                  : t.note.status}
-                            </span>
-                          </div>
-                          <section>
-                            <h3>目录</h3>
-                            {outline.length ? (
-                              outline.map(({ title, level, offset }) => (
-                                <button
-                                  className="outline-link"
-                                  key={offset}
-                                  style={{ paddingLeft: (level - 2) * 10 }}
-                                  onClick={() => {
-                                    editor.current?.goTo(offset);
-                                  }}
-                                >
-                                  {title}
-                                </button>
-                              ))
-                            ) : (
-                              <p>使用二级、三级标题自动生成目录。</p>
-                            )}
-                          </section>
-                          {notes.some((n) => n.parentPath === t.note.path) && (
-                            <section>
-                              <h3>推导子笔记</h3>
-                              {notes
-                                .filter((n) => n.parentPath === t.note.path)
-                                .map((child) => (
-                                  <div
-                                    key={child.path}
-                                    className="note-row-wrap"
-                                  >
-                                    <button
-                                      className="related-link"
-                                      onClick={() => void openNote(child.path)}
-                                    >
-                                      ↳ {child.title}
-                                    </button>
-                                    <button
-                                      type="button"
-                                      className="note-split-trigger"
-                                      style={{ opacity: 1 }}
-                                      onClick={() =>
-                                        void openSplitNote(child.path)
-                                      }
-                                    >
-                                      分屏
-                                    </button>
-                                  </div>
-                                ))}
-                            </section>
-                          )}
-                        </>
-                      )}
-                      {contextTab === "links" && (
-                        <>
-                          {Boolean(t.note.metadata.kb_source) && (
-                            <section>
-                              <h3>材料来源</h3>
-                              <p>
-                                {(t.note.metadata.kb_source as any).paperdesk
-                                  ? `${(t.note.metadata.kb_source as any).paperdesk.title} · PDF 第 ${(t.note.metadata.kb_source as any).paperdesk.page} 页`
-                                  : String(
-                                      (t.note.metadata.kb_source as any).kind,
-                                    )}
-                              </p>
-                              {(t.note.metadata.kb_source as any).paperdesk && (
-                                <button
-                                  className="secondary"
-                                  onClick={() => {
-                                    const source = t.note.metadata
-                                      .kb_source as any;
-                                    void openResolvedExternal(
-                                      async () =>
-                                        (
-                                          await api(
-                                            "GET",
-                                            `/paperdesk/source?sourceId=${encodeURIComponent(source.id)}`,
-                                          )
-                                        ).url,
-                                    ).catch((e) => notify(e.message, true));
-                                  }}
-                                >
-                                  回到纸间原页
-                                  <ArrowUpRight size={13} />
-                                </button>
-                              )}
-                              {(t.note.metadata.kb_source as any).kind ===
-                                "pdf" &&
-                                (t.note.metadata.kb_source as any)
-                                  .assetPath && (
-                                  <div className="pdf-source-actions">
-                                    <button
-                                      type="button"
-                                      className="secondary"
-                                      onClick={() => {
-                                        const source = t.note.metadata
-                                          .kb_source as any;
-                                        setAttachment({
-                                          label:
-                                            source.document?.originalName ||
-                                            source.title ||
-                                            "原始 PDF",
-                                          assetPath: source.assetPath,
-                                          isPdf: true,
-                                        });
-                                      }}
-                                    >
-                                      预览原 PDF
-                                    </button>
-                                    {window.workbench?.openAsset && (
-                                      <button
-                                        type="button"
-                                        className="text-button"
-                                        onClick={() =>
-                                          void window.workbench!.openAsset!(
-                                            (t.note.metadata.kb_source as any)
-                                              .assetPath,
-                                          )
-                                        }
-                                      >
-                                        系统打开
-                                      </button>
-                                    )}
-                                  </div>
-                                )}
-                            </section>
-                          )}
-                          <section>
-                            <div className="sidebar-section-header">
-                              <h3>相关笔记与附件</h3>
-                              {t.note.owner !== "paperdesk" && (
-                                <>
-                                  <input
-                                    ref={pdfCiteInput}
-                                    type="file"
-                                    multiple
-                                    accept=".pdf,application/pdf"
-                                    hidden
-                                    onChange={(e) => {
-                                      void importAndCitePdf([
-                                        ...(e.target.files || []),
-                                      ]);
-                                      e.target.value = "";
-                                    }}
-                                  />
-                                  <button
-                                    type="button"
-                                    className="text-button"
-                                    disabled={importingPdfCite}
-                                    onClick={() =>
-                                      pdfCiteInput.current?.click()
-                                    }
-                                  >
-                                    {importingPdfCite
-                                      ? "导入中…"
-                                      : "+ 引用 PDF"}
-                                  </button>
-                                </>
-                              )}
-                            </div>
-                            {relations?.outgoing?.length ? (
-                              relations.outgoing
-                                .slice(0, 12)
-                                .map((link: any, i: number) => (
-                                  <button
-                                    key={i}
-                                    className="related-link"
-                                    title={
-                                      link.sha256
-                                        ? `SHA-256: ${link.sha256}`
-                                        : link.to_ref
-                                    }
-                                    onClick={() => {
-                                      if (link.kind === "asset")
-                                        setAttachment(link);
-                                      else if (link.kind === "interactive")
-                                        void followLink(
-                                          link.to_ref,
-                                          link.label,
-                                        );
-                                      else if (link.resolved)
-                                        void openNote(link.to_ref);
-                                      else {
-                                        setQuery(link.to_ref);
-                                        notify("已按链接内容查找笔记");
-                                      }
-                                    }}
-                                  >
-                                    <Link2 size={12} />
-                                    {link.label || link.to_ref}
-                                  </button>
-                                ))
-                            ) : (
-                              <p>用 [[笔记标题]] 连接已有理解。</p>
-                            )}
-                          </section>
-                          <section>
-                            <h3>被哪些笔记引用</h3>
-                            {relations?.incoming?.length ? (
-                              relations.incoming.map((link: any, i: number) => (
-                                <button
-                                  key={i}
-                                  className="related-link"
-                                  onClick={() => void openNote(link.from_path)}
-                                >
-                                  <ArrowLeft size={12} />
-                                  {notes.find((n) => n.path === link.from_path)
-                                    ?.title || link.from_path}
-                                </button>
-                              ))
-                            ) : (
-                              <p>新的反向连接会出现在这里。</p>
-                            )}
-                          </section>
-                        </>
-                      )}
-                      {contextTab === "ai" && (
-                        <NoteSidebarChat
-                          vaultId={status.vault.id}
-                          note={t.note}
-                          selection={editorSelection}
-                          relatedNotesList={[
-                            ...new Map<string, { path: string; title: string }>(
-                              [
-                                ...(relations?.outgoing || [])
-                                  .filter(
-                                    (link: any) =>
-                                      link.kind === "note" && link.resolved,
-                                  )
-                                  .map(
-                                    (
-                                      link: any,
-                                    ): [
-                                      string,
-                                      { path: string; title: string },
-                                    ] => {
-                                      const matched = notes.find(
-                                        (n) => n.path === link.to_ref,
-                                      );
-                                      return [
-                                        link.to_ref,
-                                        {
-                                          path: link.to_ref,
-                                          title:
-                                            matched?.title ||
-                                            link.label ||
-                                            link.to_ref,
-                                        },
-                                      ];
-                                    },
-                                  ),
-                                ...(relations?.incoming || []).map(
-                                  (
-                                    link: any,
-                                  ): [
-                                    string,
-                                    { path: string; title: string },
-                                  ] => {
-                                    const matched = notes.find(
-                                      (n) => n.path === link.from_path,
-                                    );
-                                    return [
-                                      link.from_path,
-                                      {
-                                        path: link.from_path,
-                                        title: matched?.title || link.from_path,
-                                      },
-                                    ];
-                                  },
-                                ),
-                              ].filter(([refPath]) => refPath !== t.note.path),
-                            ).values(),
-                          ]}
-                          enabled={Boolean(
-                            status?.capabilities?.noteChat ??
-                              status?.capabilities?.codexCli ??
-                              status?.capabilities?.antigravityCli,
-                          )}
-                          canOptimize={Boolean(
-                            status?.capabilities?.noteOptimization &&
-                              t.note.owner !== "paperdesk",
-                          )}
-                          capabilities={status?.capabilities || {}}
-                          onBeforeSend={async () => {
-                            const currentTab = tabs.current[active];
-                            if (
-                              currentTab?.dirty &&
-                              currentTab.status !== "conflict"
-                            ) {
-                              await flushPath(active);
-                            }
-                          }}
-                          onInsertAtCursor={(text) => {
-                            editor.current?.insertAtCursor(text);
-                            notify("已插入到笔记当前位置");
-                          }}
-                          onAppendToNote={(text) => {
-                            editor.current?.append(text);
-                            notify("已追加到笔记末尾");
-                          }}
-                          onConvertToOptimize={(instruction) => {
-                            setOptimizeInstruction(instruction);
-                            setOptimizing(t.note);
-                          }}
-                          notify={notify}
-                        />
-                      )}
-                    </div>
-                  </aside>
+                  <RightContextRail
+                    contextTab={contextTab}
+                    onSelectTab={setContextTab}
+                    vaultId={status.vault.id}
+                    capabilities={status?.capabilities || {}}
+                    note={t.note}
+                    notes={notes}
+                    outline={outline}
+                    relations={relations}
+                    editorSelection={editorSelection}
+                    importingPdfCite={importingPdfCite}
+                    pdfCiteInput={pdfCiteInput}
+                    onGoToOffset={(offset) => editor.current?.goTo(offset)}
+                    onOpenNote={(path) => void openNote(path)}
+                    onOpenSplitNote={(path) => void openSplitNote(path)}
+                    onFollowLink={(href, label) => void followLink(href, label)}
+                    onSetAttachment={setAttachment}
+                    onSetQuery={setQuery}
+                    onImportPdfCite={(files) => void importAndCitePdf(files)}
+                    onBeforeChatSend={async () => {
+                      const currentTab = editors.get(active);
+                      if (
+                        currentTab?.dirty &&
+                        currentTab.status !== "conflict"
+                      ) {
+                        await editors.flush(active);
+                      }
+                    }}
+                    onInsertAtCursor={(text) => {
+                      editor.current?.insertAtCursor(text);
+                      notify("已插入到笔记当前位置");
+                    }}
+                    onAppendToNote={(text) => {
+                      editor.current?.append(text);
+                      notify("已追加到笔记末尾");
+                    }}
+                    onConvertToOptimize={(instruction) => {
+                      setOptimizeInstruction(instruction);
+                      setOptimizing(t.note);
+                    }}
+                    notify={notify}
+                  />
                 )}
               </div>
             )}
@@ -2582,55 +2127,10 @@ export default function App() {
         />
       )}
       {attachment && (
-        <Modal
-          title={attachment.label}
-          wide={Boolean(attachment.isPdf)}
+        <AttachmentPreviewModal
+          attachment={attachment}
           onClose={() => setAttachment(null)}
-        >
-          {attachment.isPdf ? (
-            <>
-              <iframe
-                className="pdf-preview-frame"
-                title={attachment.label}
-                src={
-                  assetUrl(attachment.assetPath) +
-                  (attachment.page ? `#page=${attachment.page}` : "")
-                }
-              />
-              <footer className="modal-footer">
-                {window.workbench?.openAsset && (
-                  <button
-                    type="button"
-                    className="secondary"
-                    onClick={() =>
-                      void window.workbench!.openAsset!(attachment.assetPath)
-                    }
-                  >
-                    系统打开
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="primary"
-                  onClick={() => setAttachment(null)}
-                >
-                  关闭
-                </button>
-              </footer>
-            </>
-          ) : (
-            <>
-              <img
-                src={assetUrl(attachment.assetPath)}
-                alt={attachment.label}
-                style={{ maxWidth: "100%" }}
-              />
-              <p style={{ overflowWrap: "anywhere" }}>
-                SHA-256: {attachment.sha256}
-              </p>
-            </>
-          )}
-        </Modal>
+        />
       )}
       {creation && (
         <NewNoteDialog
@@ -2714,34 +2214,13 @@ export default function App() {
         />
       )}
       {folderDeleting && (
-        <Modal
-          title="删除文件夹"
-          onClose={() => {
-            if (!folderActionPending) setFolderDeleting(null);
-          }}
-        >
-          <p>
-            将「{workspaceLabel(folderDeleting.path, folders.root)}」和其中的{" "}
-            {folderDeleting.files}{" "}
-            个文件移到知识库回收站。子文件夹会一起移入，你可以撤销删除。
-          </p>
-          <footer className="modal-footer">
-            <button
-              className="secondary"
-              disabled={folderActionPending}
-              onClick={() => setFolderDeleting(null)}
-            >
-              取消
-            </button>
-            <button
-              className="primary note-delete-confirm"
-              disabled={folderActionPending}
-              onClick={() => void trashFolder()}
-            >
-              {folderActionPending ? "正在移动…" : "移到回收站"}
-            </button>
-          </footer>
-        </Modal>
+        <FolderDeleteModal
+          folderDeleting={folderDeleting}
+          foldersRoot={folders.root}
+          pending={folderActionPending}
+          onCancel={() => setFolderDeleting(null)}
+          onConfirm={() => void trashFolder()}
+        />
       )}
       {optimizing && (
         <NoteOptimization
@@ -2751,7 +2230,7 @@ export default function App() {
           capabilities={status?.capabilities || {}}
           initialInstruction={optimizeInstruction}
           saveSelected={async (paths) => {
-            await Promise.all(paths.map(flushNoteAction));
+            await Promise.all(paths.map((path) => editors.prepareAction(path)));
           }}
           onClose={() => {
             setOptimizing(null);
@@ -2771,289 +2250,60 @@ export default function App() {
         />
       )}
       {history && (
-        <Modal title="历史版本" wide onClose={() => setHistory(null)}>
-          {history.length ? (
-            <div className="history-grid">
-              <div>
-                {history.map((h) => (
-                  <button
-                    key={h.id}
-                    className={h.id === historyItem?.id ? "active" : ""}
-                    onClick={() => setHistoryItem(h)}
-                  >
-                    {shortDate(h.savedAt)}
-                    <small>
-                      {h.reason === "move"
-                        ? "移动前"
-                        : h.reason === "paperdesk"
-                          ? "纸间正文"
-                          : "保存前"}
-                    </small>
-                  </button>
-                ))}
-              </div>
-              <pre>{historyItem?.content}</pre>
-            </div>
-          ) : (
-            <p className="muted">编辑并保存后，修改前的版本会出现在这里。</p>
-          )}
-          <footer className="modal-footer">
-            <button className="secondary" onClick={() => setHistory(null)}>
-              返回
-            </button>
-            <button
-              className="primary"
-              disabled={!historyItem}
-              onClick={() => void restoreHistory()}
-            >
-              恢复选中版本
-            </button>
-          </footer>
-        </Modal>
+        <NoteHistoryModal
+          history={history}
+          historyItem={historyItem}
+          onSelect={setHistoryItem}
+          onClose={() => setHistory(null)}
+          onRestore={() => void restoreHistory()}
+        />
       )}
-      {conflict && t && (
-        <Modal title="核对两份内容" wide onClose={() => setConflict(false)}>
-          <p className="muted">
-            绿色为当前草稿新增的部分，红色为当前草稿中删去的外部内容。
-          </p>
-          <Diff
-            before={
-              t.latest?.owner === "paperdesk"
-                ? t.latest.body || ""
-                : t.latest?.content || ""
-            }
-            after={t.content}
-          />
-          <footer className="modal-footer">
-            <button
-              className="secondary"
-              onClick={() => {
-                if (!t.latest) return;
-                const preserved = t.content;
-                void api("PUT", "/draft", {
-                  path: active,
-                  content: preserved,
-                  expectedHash: t.hash,
-                }).then(() => {
-                  t.hash = t.latest!.hash;
-                  t.note = t.latest!;
-                  t.content =
-                    t.latest!.owner === "paperdesk"
-                      ? t.latest!.body || ""
-                      : t.latest!.content;
-                  t.dirty = false;
-                  t.status = "saved";
-                  render();
-                  setConflict(false);
-                  notify("已载入外部版本；原草稿仍保留在本机。");
-                });
-              }}
-            >
-              载入外部版本
-            </button>
-            <button
-              className="primary"
-              onClick={() => {
-                if (!t.latest) return;
-                t.hash = t.latest.hash;
-                t.note = t.latest;
-                t.status = "draft";
-                t.dirty = true;
-                setConflict(false);
-                render();
-                void flushPath(active)
-                  .then(() => notify("已按核对后的版本保存"))
-                  .catch((e) => notify(e.message, true));
-              }}
-            >
-              确认用当前草稿保存
-            </button>
-          </footer>
-        </Modal>
+      {conflict && (
+        <NoteConflictDialog
+          tab={conflict}
+          editors={editors}
+          onClose={() => setConflict(null)}
+          notify={notify}
+        />
       )}
       {manualLink && (
-        <Modal
-          title="复制笔记链接"
-          initialFocus='input[name="note-link"]'
+        <ManualLinkModal
+          manualLink={manualLink}
           onClose={() => setManualLink("")}
-        >
-          <label>
-            笔记链接
-            <input
-              name="note-link"
-              value={manualLink}
-              readOnly
-              onFocus={(event) => event.currentTarget.select()}
-            />
-          </label>
-        </Modal>
+        />
       )}
       {deleting && (
-        <Modal
-          title="删除笔记"
-          onClose={() => {
-            if (!noteActionPending) setDeleting(null);
-          }}
-        >
-          <p className="note-delete-description">
-            将「{deleting.title}」移到知识库回收站？你可以撤销删除。
-          </p>
-          <p className="muted note-delete-description">{deleting.path}</p>
-          <footer className="modal-footer">
-            <button
-              className="secondary"
-              disabled={noteActionPending}
-              onClick={() => setDeleting(null)}
-            >
-              取消
-            </button>
-            <button
-              className="primary note-delete-confirm"
-              disabled={noteActionPending}
-              onClick={() => void trashNote()}
-            >
-              {noteActionPending ? "正在移到回收站…" : "移到回收站"}
-            </button>
-          </footer>
-        </Modal>
+        <NoteDeleteModal
+          deleting={deleting}
+          pending={noteActionPending}
+          onCancel={() => setDeleting(null)}
+          onConfirm={() => void trashNote()}
+        />
       )}
       {titleEdit && (
-        <Modal
-          title="修改笔记标题"
-          initialFocus='input[name="note-title"]'
-          onClose={() => {
-            if (!noteActionPending) setTitleEdit(null);
-          }}
-        >
-          <form
-            onSubmit={(event) => {
-              event.preventDefault();
-              void saveTitle();
-            }}
-          >
-            <label>
-              新标题
-              <input
-                name="note-title"
-                value={titleEdit.value}
-                maxLength={200}
-                required
-                readOnly={noteActionPending}
-                onFocus={(e) => e.currentTarget.select()}
-                onChange={(e) =>
-                  setTitleEdit({ ...titleEdit, value: e.target.value })
-                }
-              />
-            </label>
-            <footer className="modal-footer">
-              <button
-                type="button"
-                className="secondary"
-                disabled={noteActionPending}
-                onClick={() => setTitleEdit(null)}
-              >
-                取消
-              </button>
-              <button
-                type="submit"
-                className="primary"
-                disabled={
-                  noteActionPending ||
-                  !titleEdit.value.trim() ||
-                  titleEdit.value.trim() === titleEdit.note.title
-                }
-              >
-                {noteActionPending ? "正在保存…" : "保存标题"}
-              </button>
-            </footer>
-          </form>
-        </Modal>
+        <TitleEditModal
+          titleEdit={titleEdit}
+          pending={noteActionPending}
+          onChange={(value) => setTitleEdit({ ...titleEdit, value })}
+          onCancel={() => setTitleEdit(null)}
+          onSubmit={() => void saveTitle()}
+        />
       )}
       {moving && (
-        <Modal
-          title="重命名或移动笔记"
-          wide
-          onClose={() => {
-            if (!noteActionPending) setMoving(null);
+        <NoteMoveModal
+          moving={moving}
+          movePath={movePath}
+          movePreview={movePreview}
+          folders={folders}
+          scopedVault={Boolean(status?.vault?.scopePath)}
+          pending={noteActionPending}
+          onChangePath={(nextPath) => {
+            setMovePath(nextPath);
+            setMovePreview(null);
           }}
-        >
-          {status?.vault?.scopePath && (
-            <p className="muted">
-              当前只更新所选子文件夹内的链接。如需同时更新其他目录的引用，请先打开整个知识库。
-            </p>
-          )}
-          <label>
-            目标文件夹
-            <select
-              value={
-                [folders.root, ...folders.folders].includes(
-                  noteFolder(movePath),
-                )
-                  ? noteFolder(movePath)
-                  : ""
-              }
-              disabled={noteActionPending}
-              onChange={(event) => {
-                if (!event.target.value) return;
-                setMovePath(
-                  event.target.value +
-                    "/" +
-                    movePath.slice(movePath.lastIndexOf("/") + 1),
-                );
-                setMovePreview(null);
-              }}
-            >
-              <option value="" disabled>
-                选择工作台文件夹
-              </option>
-              <FolderOptions {...folders} />
-            </select>
-          </label>
-          <label>
-            知识库内的新位置
-            <input
-              value={movePath}
-              readOnly={noteActionPending}
-              onChange={(e) => {
-                setMovePath(e.target.value);
-                setMovePreview(null);
-              }}
-            />
-          </label>
-          {movePreview && (
-            <div className="move-preview">
-              <p>
-                将更新以下 {movePreview.changes.length} 篇笔记中的可解析链接：
-              </p>
-              {movePreview.changes.map((c) => (
-                <details key={c.path}>
-                  <summary>{c.path}</summary>
-                  <Diff before={c.before} after={c.after} />
-                </details>
-              ))}
-            </div>
-          )}
-          <footer className="modal-footer">
-            <button
-              className="secondary"
-              disabled={noteActionPending}
-              onClick={() => setMoving(null)}
-            >
-              返回
-            </button>
-            <button
-              className="primary"
-              disabled={
-                noteActionPending ||
-                !movePath.trim() ||
-                movePath === moving.path
-              }
-              onClick={() => void move(Boolean(movePreview))}
-            >
-              {movePreview ? "确认移动并更新链接" : "预览链接更新"}
-            </button>
-          </footer>
-        </Modal>
+          onCancel={() => setMoving(null)}
+          onSubmit={(apply) => void move(apply)}
+        />
       )}
       <CommandPalette
         open={paletteOpen}
@@ -3069,7 +2319,7 @@ export default function App() {
         onNavigate={(next) => void navigate(next)}
         onRefresh={() =>
           void api("POST", "/refresh")
-            .then(() => refresh())
+            .then(() => refreshLists(true))
             .then(() => notify("已重新读取知识库"))
             .catch((e) => notify(e.message, true))
         }

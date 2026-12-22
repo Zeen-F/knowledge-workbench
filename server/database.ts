@@ -35,6 +35,7 @@ export function openDatabase(dir: string) {
     db.exec(
       "CREATE INDEX IF NOT EXISTS notes_parent_path ON notes(parent_path)",
     );
+    migrateSourceReviews(db);
     db.exec("COMMIT");
   } catch (error) {
     db.exec("ROLLBACK");
@@ -48,4 +49,36 @@ export function openDatabase(dir: string) {
     "UPDATE job_items SET state='pending' WHERE state='running'",
   ).run();
   return db;
+}
+
+// Run in the same transaction as the marker. Older clients reset user_version
+// and use positional INSERTs into jobs, job_items and proposals.
+function migrateSourceReviews(db: DatabaseSync) {
+  db.exec(
+    "CREATE TABLE IF NOT EXISTS source_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)",
+  );
+  if (db.prepare("SELECT 1 FROM source_migrations WHERE version=1").get())
+    return;
+  db.exec(`
+    CREATE TABLE source_receipts(
+      vault_id TEXT NOT NULL, transfer_id TEXT NOT NULL, source_id TEXT,
+      original_path TEXT, baseline TEXT, state TEXT NOT NULL, reason TEXT NOT NULL,
+      version TEXT, conflict INTEGER NOT NULL DEFAULT 0, approved TEXT,
+      revision INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY(vault_id, transfer_id), UNIQUE(vault_id, source_id)
+    );
+    CREATE TABLE source_versions(
+      vault_id TEXT NOT NULL, transfer_id TEXT NOT NULL, version TEXT NOT NULL,
+      evidence TEXT NOT NULL, recorded_at TEXT NOT NULL,
+      PRIMARY KEY(vault_id, transfer_id, version)
+    );
+    CREATE TABLE source_review_events(
+      sequence INTEGER PRIMARY KEY, vault_id TEXT NOT NULL, transfer_id TEXT NOT NULL,
+      source_id TEXT, version TEXT, state TEXT NOT NULL, reason TEXT NOT NULL,
+      recorded_at TEXT NOT NULL, action TEXT NOT NULL
+    );
+    CREATE INDEX source_review_history ON source_review_events(vault_id,transfer_id,sequence);
+    CREATE INDEX source_original_path ON source_receipts(vault_id,original_path);
+    INSERT INTO source_migrations VALUES(1,datetime('now'));
+  `);
 }

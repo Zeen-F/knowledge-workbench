@@ -96,7 +96,7 @@ export type DocumentMeta = z.infer<typeof documentMetaSchema>;
 export const sourceRefSchema = z.object({
   schema: z.literal("source-ref/v1"),
   id: z.string().uuid(),
-  kind: z.enum(["image", "text", "paperdesk", "markdown", "pdf"]),
+  kind: z.enum(["image", "text", "paperdesk", "markdown", "pdf", "ai-answer"]),
   capturedAt: z.string(),
   title: z.string().max(1000),
   assetPath: relativePathSchema.optional(),
@@ -114,6 +114,16 @@ export const sourceRefSchema = z.object({
     .optional(),
   document: documentMetaSchema.optional(),
   paperdesk: paperdeskRefSchema.optional(),
+  aiAnswer: z
+    .object({
+      engine: z.enum(["codex-cli", "antigravity-cli"]),
+      model: z.string().max(200).nullable(),
+      sha256: hashSchema,
+      documentTitle: z.string().max(1000).optional(),
+      page: z.number().int().positive().optional(),
+    })
+    .strict()
+    .optional(),
   transferId: z.string().uuid().optional(),
   taskId: z.string().uuid().optional(),
 });
@@ -161,6 +171,7 @@ export type CollectionTask = {
   count: number;
 };
 export type Capture = {
+  reviewState?: string;
   id: string;
   path: string;
   ref: SourceRef;
@@ -245,6 +256,7 @@ export type BatchSnapshot = {
   codexOptions?: CodexOptions;
   instruction: string;
   sources: Capture[];
+  sourceChecks?: Record<string, string>;
   references: NoteReference[];
   noteRevision?: NoteReference & {
     noteType: "concept" | "learning-log";
@@ -426,11 +438,90 @@ export const providerSchema = z.object({
   apiKey: z.string().max(10000).optional(),
 });
 export type Provider = z.infer<typeof providerSchema>;
+const answerPage = z.number().int().positive();
+const answerPageText = z
+  .object({
+    page: answerPage,
+    text: z.string().max(4000),
+    truncated: z.boolean(),
+    textAvailable: z.boolean(),
+  })
+  .strict();
+const answerEvidence = z
+  .object({
+    documentId: z.string().uuid(),
+    title: z.string().max(1000),
+    pdfSha256: hashSchema,
+    page: answerPage,
+    pages: z.array(answerPageText).max(3),
+    selection: z
+      .discriminatedUnion("kind", [
+        z
+          .object({
+            kind: z.literal("text"),
+            page: answerPage,
+            quote: z.string().max(4000),
+            truncated: z.boolean(),
+          })
+          .strict(),
+        z
+          .object({
+            kind: z.literal("region"),
+            page: answerPage,
+            imageSent: z.literal(false),
+          })
+          .strict(),
+      ])
+      .nullable(),
+    annotation: z
+      .object({
+        kind: z.string().max(100),
+        page: answerPage,
+        quote: z.string().max(4000),
+        comment: z.string().max(2000),
+        truncated: z.boolean(),
+      })
+      .strict()
+      .nullable(),
+    supplements: z
+      .array(
+        z
+          .object({
+            pages: z.array(answerPageText).min(1).max(3),
+            limitations: z.array(z.string().max(1000)).max(20),
+          })
+          .strict(),
+      )
+      .max(4),
+    limitations: z.array(z.string().max(1000)).max(20),
+  })
+  .strict();
+
+export const answerPacketSchema = z
+  .object({
+    schema: z.literal("xireader-answer/v1"),
+    id: z.string().uuid(),
+    createdAt: z.iso.datetime(),
+    engine: z.enum(["codex-cli", "antigravity-cli"]),
+    model: z.string().max(200).nullable(),
+    answer: z
+      .string()
+      .max(100000)
+      .refine((s) => !!s.trim()),
+    comment: z.string().max(20000),
+    evidence: answerEvidence.nullable(),
+    digestScope: z.literal("manifest-except-sha256/sorted-json-utf8/v1"),
+    sha256: hashSchema,
+  })
+  .strict();
+export type AnswerPacket = z.infer<typeof answerPacketSchema>;
+
 export const transferSchema = z.object({
   schema: z.literal("paperdesk-capture/v1"),
   id: z.string().uuid(),
   createdAt: z.iso.datetime(),
   source: paperdeskRefSchema,
+  requestHash: hashSchema.optional(),
   comment: z.string().max(20000).default(""),
   image: z
     .object({

@@ -4180,3 +4180,33 @@ button.capture-delete-single {
   line-height: 1;
   cursor: pointer;
 }
+
+.paperdesk-review {
+  padding: 0 2px 4px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  line-height: 1.65;
+  color: var(--ink);
+  font-size: 14px;
+}
+.paperdesk-review img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+.paperdesk-review pre {
+  white-space: pre-wrap;
+  font: inherit;
+  border-left: 3px solid var(--line);
+  margin: 6px 0 14px;
+  padding: 4px 12px;
+}
+.paperdesk-review h3 {
+  font-size: 14px;
+  margin: 12px 0 0;
+}
+.paperdesk-review-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}

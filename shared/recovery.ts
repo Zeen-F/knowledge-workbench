@@ -28,6 +28,7 @@ export type RecoveryRecord = z.infer<typeof recoveryRecordSchema>;
 export type StoredRecovery = { record: RecoveryRecord; hash: string };
 
 export const SERVICE_FEATURES = {
+  sourceReview: 1,
   reliability: 1,
   recovery: 1,
   researchProfiles: 1,

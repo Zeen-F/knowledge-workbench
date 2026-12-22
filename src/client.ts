@@ -4,6 +4,8 @@ export class ApiError extends Error {
   status?: number;
 }
 let ready: Promise<unknown> | undefined;
+let session = 0;
+export const sessionGeneration = () => session;
 export async function api<T = any>(
   method: string,
   route: string,
@@ -40,6 +42,7 @@ export async function api<T = any>(
   const data = await r.json();
   if (r.status === 401 && data.code === "SESSION_EXPIRED" && retry) {
     ready = undefined;
+    session++;
     return api<T>(method, route, body, false);
   }
   if (!r.ok) {

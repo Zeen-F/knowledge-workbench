@@ -27,6 +27,11 @@ import {
   type NoteChatTurnStatus,
 } from "../shared/note-chat";
 import { api, type ApiError } from "./client";
+import {
+  isServerEventsConnected,
+  subscribeServerEvent,
+  subscribeServerEventsStatus,
+} from "./events";
 import { antigravityCliLabels, codexCliLabels, useAiCliStatus } from "./Panels";
 import { assetUrl, renderMarkdown } from "./markdown";
 
@@ -334,35 +339,48 @@ export function NoteSidebarChat({
   const liveTurn = current?.turns.at(-1);
   const active = Boolean(liveTurn && ACTIVE_STATES.has(liveTurn.status));
 
-  // Poll active session smoothly while a turn is streaming.
+  // Stream active session updates over local SSE, with adaptive polling fallback.
   useEffect(() => {
     if (!current?.id || !active) return;
+    const sessionId = current.id;
     let stopped = false;
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const applySession = (next: NoteChatSession) => {
+      if (stopped || !alive.current || currentRef.current?.id !== sessionId)
+        return;
+      setCurrent(next);
+      const stillActive = next.turns.some((t) => ACTIVE_STATES.has(t.status));
+      if (!stillActive) void loadSessions().catch(() => {});
+    };
     const tick = async () => {
       try {
         const res = await api<{ session: NoteChatSession }>(
           "GET",
-          "/note-chat/sessions/" + encodeURIComponent(current.id),
+          "/note-chat/sessions/" + encodeURIComponent(sessionId),
         );
-        if (
-          !stopped &&
-          alive.current &&
-          currentRef.current?.id === current.id
-        ) {
-          setCurrent(res.session);
-          const stillActive = res.session.turns.some((t) =>
-            ACTIVE_STATES.has(t.status),
-          );
-          if (!stillActive) void loadSessions().catch(() => {});
-        }
+        applySession(res.session);
       } catch {
         // Retry on next tick.
       }
     };
-    const timer = setInterval(() => void tick(), 450);
+    const resetFallbackPoll = (sseLive: boolean) => {
+      if (timer) clearInterval(timer);
+      timer = setInterval(() => void tick(), sseLive ? 2500 : 450);
+    };
+    const offEvent = subscribeServerEvent<{
+      sessionId: string;
+      session: NoteChatSession;
+    }>("note-chat", (payload) => {
+      if (payload?.sessionId === sessionId && payload.session)
+        applySession(payload.session);
+    });
+    const offStatus = subscribeServerEventsStatus(resetFallbackPoll);
+    if (!timer) resetFallbackPoll(isServerEventsConnected());
     return () => {
       stopped = true;
-      clearInterval(timer);
+      offEvent();
+      offStatus();
+      if (timer) clearInterval(timer);
     };
   }, [current?.id, active, loadSessions]);
 

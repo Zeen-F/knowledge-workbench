@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { startService } from "../server/app.ts";
+import { packageFile, png } from "../tests/synthetic-packet.ts";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "kwb-ui-recovery-"));
 const vaultDir = path.join(root, "vault");
@@ -240,6 +241,189 @@ try {
   );
   await page.unroute("**/api/relations?*");
   checks.push("out of order relation reads");
+
+  // Exercise a real timer tick after a clean refresh and keep all editor tabs
+  // open. Count the actual network calls, including any editor body re-reads.
+  const pulse = (event) =>
+    page.evaluate((name) => window.dispatchEvent(new Event(name)), event);
+  const frames = () =>
+    page.evaluate(
+      () =>
+        new Promise((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(resolve)),
+        ),
+    );
+  const statusResponse = () =>
+    page.waitForResponse("**/api/status", { timeout: 10000 });
+  await Promise.all([statusResponse(), pulse("focus")]);
+  await frames();
+  const lists = [];
+  const record = (request) => {
+    const url = new URL(request.url());
+    if (
+      /^\/api\/(notes?|captures|jobs|proposals|folders|collection-tasks|paperdesk\/issues)$/.test(
+        url.pathname,
+      )
+    )
+      lists.push(url.pathname);
+  };
+  page.on("request", record);
+  await statusResponse();
+  await frames();
+  await statusResponse();
+  await frames();
+  page.off("request", record);
+  expect(lists).toEqual([]);
+  checks.push("two unchanged polls without list or editor body requests");
+
+  let releaseList;
+  let listArrived = false;
+  const listGate = new Promise((resolve) => {
+    releaseList = resolve;
+  });
+  await page.route(
+    "**/api/notes",
+    async (route) => {
+      const response = await route.fetch();
+      listArrived = true;
+      await listGate;
+      await route.fulfill({ response });
+    },
+    { times: 1 },
+  );
+  const beta = path.join(vaultDir, "Beta.md");
+  fs.writeFileSync(beta, "# Beta\n\n旧版内容");
+  await pulse("focus");
+  await expect.poll(() => listArrived).toBe(true);
+  fs.writeFileSync(beta, "# Beta\n\n重连后新内容");
+  fs.writeFileSync(path.join(vaultDir, "Newest.md"), "# Newest");
+  service.vault.scan();
+  await pulse("online");
+  const noteEditor = page.getByLabel("笔记编辑器");
+  await expect(noteEditor).toContainText("重连后新内容");
+  const late = page.waitForResponse("**/api/notes");
+  releaseList();
+  await late;
+  await frames();
+  await expect(noteEditor).toContainText("重连后新内容");
+  await expect(page.locator(".note-list")).toContainText("Newest");
+  checks.push(
+    "late list after reconnect cannot replace newer notes or editor content",
+  );
+
+  // Hold the acknowledgement after the file is already written. The second
+  // revision must survive both the late acknowledgement and a failed close.
+  const saveButton = page.locator(".editor-status button");
+  const appendText = async (text) => {
+    await noteEditor.click();
+    await noteEditor.press(
+      process.platform === "darwin" ? "Meta+ArrowDown" : "Control+End",
+    );
+    await page.keyboard.insertText("\n" + text);
+  };
+  const draftKey = `kwb-draft:${service.vaultId}:Beta.md`;
+  const localDraft = () =>
+    page.evaluate(
+      (key) => JSON.parse(localStorage.getItem(key) || "null"),
+      draftKey,
+    );
+  const held = Promise.withResolvers();
+  let firstHash;
+  const writes = [];
+  await page.route("**/api/note", async (route) => {
+    const request = route.request();
+    if (request.method() !== "PUT" || request.postDataJSON().path !== "Beta.md")
+      return route.continue();
+    writes.push(request.postDataJSON());
+    if (writes.length === 1) {
+      const response = await route.fetch();
+      firstHash = (await response.json()).hash;
+      await held.promise;
+      await route.fulfill({ response });
+    } else {
+      await route.fulfill({
+        status: 503,
+        json: { error: "synthetic save unavailable" },
+      });
+    }
+  });
+  try {
+    await appendText("第一轮保存");
+    await saveButton.click();
+    await expect.poll(() => firstHash).toBeTruthy();
+    await appendText("第二轮输入");
+    await page
+      .locator(".note-list")
+      .getByRole("button", { name: "Alpha", exact: true })
+      .click();
+    await appendText("独立保存另一篇");
+    await saveButton.click();
+    await expect(page.locator(".editor-status")).toContainText(
+      "已保存到知识库",
+    );
+    expect(fs.readFileSync(path.join(vaultDir, "Alpha.md"), "utf8")).toContain(
+      "独立保存另一篇",
+    );
+    expect(fs.readFileSync(beta, "utf8")).not.toContain("第二轮输入");
+    expect((await localDraft()).content).toContain("第二轮输入");
+  } finally {
+    held.resolve();
+  }
+  await page
+    .locator(".tab-strip")
+    .getByRole("button", { name: /^Beta/ })
+    .click();
+  await expect(page.locator(".editor-status")).toContainText("保存未完成");
+  await expect(noteEditor).toContainText("第二轮输入");
+  expect(writes[1].expectedHash).toBe(firstHash);
+  expect((await localDraft()).baseHash).toBe(firstHash);
+  await page.getByRole("button", { name: "关闭 Beta", exact: true }).click();
+  await expect(page.locator(".toast")).toContainText("标签页已保留");
+  await expect(noteEditor).toContainText("第二轮输入");
+  expect(
+    await page.evaluate(() =>
+      window.dispatchEvent(new Event("beforeunload", { cancelable: true })),
+    ),
+  ).toBe(false);
+  await page.unroute("**/api/note");
+  await page.getByRole("button", { name: "重试保存", exact: true }).click();
+  await expect(page.locator(".editor-status")).toContainText("已保存到知识库");
+  expect(await localDraft()).toBeNull();
+  expect(fs.readFileSync(beta, "utf8")).toContain("第二轮输入");
+  checks.push(
+    "late acknowledgement, independent editing, failed close, retained draft and retry",
+  );
+
+  await noteEditor.click();
+  await page.keyboard.insertText("本地编辑需要保留");
+  fs.writeFileSync(beta, "# Beta\n\n外部编辑需要保留");
+  await pulse("focus");
+  await expect(page.locator(".conflict-banner")).toBeVisible();
+  await expect(noteEditor).toContainText("本地编辑需要保留");
+  expect(fs.readFileSync(beta, "utf8")).toContain("外部编辑需要保留");
+  checks.push("external edit preserves dirty editor and disk versions");
+  const reviewConflict = page.getByRole("button", {
+    name: "核对差异",
+    exact: true,
+  });
+  await reviewConflict.click();
+  const diff = page.getByRole("dialog", { name: "核对两份内容" });
+  await expect(diff).toBeVisible();
+  fs.writeFileSync(beta, "# Beta\n\n核对期间又有更新");
+  await diff.getByRole("button", { name: "确认用当前草稿保存" }).click();
+  await expect(diff).toHaveCount(0);
+  await expect(page.locator(".editor-status")).toContainText("冲突待核对");
+  expect(fs.readFileSync(beta, "utf8")).toContain("核对期间又有更新");
+  await expect(noteEditor).toContainText("本地编辑需要保留");
+  await reviewConflict.click();
+  await diff.getByRole("button", { name: "载入外部版本" }).click();
+  await expect(noteEditor).toContainText("核对期间又有更新");
+  expect(service.vault.read("Beta.md").draft.content).toContain(
+    "本地编辑需要保留",
+  );
+  checks.push(
+    "a second external write invalidates the reviewed version and the local copy survives",
+  );
   const source = service.captures.list()[0];
   const job = service.processing.create([source.id], [], "codex", "");
   const proposal = service.processing.submit(
@@ -295,6 +479,53 @@ try {
   });
   checks.push(
     "offline review navigation/reload recovery and latest acceptance",
+  );
+  // A second client can add a task, receive an attachment or restore trash
+  // while a picker is already open. No close and reopen should be necessary.
+  await Promise.all([
+    page.waitForResponse("**/api/collection-tasks"),
+    page.waitForResponse("**/api/paperdesk/issues"),
+    page
+      .getByRole("button", { name: /收集箱/ })
+      .first()
+      .click(),
+  ]);
+  await expect(page.getByLabel("已有收集任务")).toBeEmpty();
+  await page.getByLabel("新收集任务名称").fill("未完成的任务名");
+  const task = service.captures.createTask("其他窗口创建的任务");
+  const packet = packageFile(vaultDir, { image: true });
+  const image = path.join(packet.folder, "selection.png");
+  fs.unlinkSync(image);
+  await pulse("focus");
+  const picker = page.getByLabel("已有收集任务");
+  await expect(picker).toContainText("0 份材料");
+  const pending = page.getByText("有 1 份 XiReader 材料尚未接收");
+  await expect(pending).toBeVisible();
+  const added = service.captures.add({
+    title: "跨窗口材料",
+    text: "test",
+    taskId: task.id,
+  });
+  fs.writeFileSync(image, png);
+  await pulse("focus");
+  await expect(picker).toContainText("1 份材料");
+  await expect(pending).toHaveCount(0);
+  await expect(page.getByLabel("新收集任务名称")).toHaveValue("未完成的任务名");
+  await page
+    .getByRole("button", { name: "继续任务 其他窗口创建的任务" })
+    .click();
+  await page.getByRole("button", { name: "已删除 · 恢复材料" }).click();
+  await expect(page.getByText("没有已删除的材料")).toBeVisible();
+  service.captures.setDeleted([added.id], true, task.id);
+  await pulse("focus");
+  await expect(
+    page.getByRole("button", { name: "恢复 跨窗口材料" }),
+  ).toBeVisible();
+  service.captures.setDeleted([added.id], false, task.id);
+  await pulse("focus");
+  await expect(page.getByText("没有已删除的材料")).toBeVisible();
+  checks.push(
+    "open task picker, delayed attachment and trash follow other clients while preserving input",
   );
   expect(errors).toEqual([]);
   console.log(JSON.stringify({ checks, errors }, null, 2));

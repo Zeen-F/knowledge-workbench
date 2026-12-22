@@ -15,7 +15,7 @@ const paperdeskRoot = path.resolve(source),
   { createApp } = await import(
     pathToFileURL(path.join(paperdeskRoot, "server/app.mjs")).href
   );
-const { readerLayoutPdf } = await import(
+const { readerLayoutPdf, readerLayoutText } = await import(
   pathToFileURL(path.join(paperdeskRoot, "tests/fixtures/reader-layout.mjs"))
     .href
 );
@@ -24,8 +24,11 @@ const root = fs.realpathSync.native(
   ),
   vaultDir = path.join(root, "vault");
 fs.mkdirSync(path.join(vaultDir, ".obsidian"), { recursive: true });
-const sample = readerLayoutPdf({ pageCount: 3, variant: "knowledge" }),
+const sample = readerLayoutPdf({ pageCount: 6, variant: "knowledge" }),
   pdfFile = path.join(vaultDir, "示例.pdf");
+const offset = sample.indexOf(readerLayoutText(6));
+assert.notEqual(offset, -1);
+sample.write("VDD = 1.2 V".padEnd(readerLayoutText(6).length), offset, "ascii");
 fs.writeFileSync(pdfFile, sample);
 const evidence = path.resolve("output/playwright/paperdesk");
 fs.mkdirSync(evidence, { recursive: true });
@@ -122,32 +125,21 @@ try {
   // Missing or incomplete attachments wait; restoration imports once and reuses the image.
   const delayedId = randomUUID(),
     delayed = path.join(vaultDir, "Paperdesk/Exports", delayedId);
-  fs.mkdirSync(delayed);
-  const manifest = JSON.parse(
-    fs.readFileSync(
-      path.join(
-        vaultDir,
-        "Paperdesk/Exports",
-        exported.region.requestId,
-        "manifest.json",
-      ),
-      "utf8",
-    ),
-  );
-  fs.writeFileSync(
-    path.join(delayed, "manifest.json"),
-    JSON.stringify({
-      ...manifest,
-      id: delayedId,
-      comment: "同图的新疑问，独立记录。",
-    }),
+  await request("/integrations/knowledge/export", {
+    ...exported.region,
+    requestId: delayedId,
+    comment: "同图的新疑问，独立记录。",
+  });
+  fs.renameSync(
+    path.join(delayed, "selection.png"),
+    path.join(root, "delayed.png"),
   );
   assert.deepEqual(workbench.captures.importPaperdesk().pending, [delayedId]);
   fs.writeFileSync(path.join(delayed, "selection.png"), Buffer.from("partial"));
   assert.deepEqual(workbench.captures.importPaperdesk().pending, [delayedId]);
   fs.writeFileSync(
     path.join(delayed, "selection.png"),
-    workbench.captures.image(regionCapture.ref),
+    fs.readFileSync(path.join(root, "delayed.png")),
   );
   assert.equal(workbench.captures.importPaperdesk().imported, 1);
   assert.equal(workbench.captures.importPaperdesk().imported, 0);
@@ -160,6 +152,77 @@ try {
         .map((c) => c.ref.assetPath),
     ).size,
     1,
+  );
+  const voltage = {
+    requestId: randomUUID(),
+    documentId: document.id,
+    page: 6,
+    rects: [{ x: 0.1, y: 0.2, width: 0.3, height: 0.4 }],
+    quote: "VDD = 1.2 V",
+    comment: "A local return point",
+  };
+  const packet = await request("/integrations/knowledge/export", voltage);
+  const file = path.join(vaultDir, packet.relativePath, "manifest.json");
+  const intact = fs.readFileSync(file, "utf8");
+  fs.writeFileSync(file, intact.replace("1.2 V", "1.8 V"));
+  assert.equal(
+    workbench.captures.importPaperdesk().imported,
+    0,
+    "不得采信第六页被改成 1.8 V 的摘录",
+  );
+  fs.writeFileSync(file, intact);
+  assert.equal(workbench.captures.importPaperdesk().imported, 1);
+  assert.equal(workbench.captures.importPaperdesk().imported, 0);
+  const recovered = workbench.captures
+    .list()
+    .find((c) => c.ref.transferId === voltage.requestId);
+  assert.equal(recovered.ref.paperdesk.quote, "VDD = 1.2 V");
+  assert.equal(
+    workbench.captures.reviews.inspect(recovered.id).status,
+    "conflict",
+  );
+  assert.throws(
+    () => workbench.processing.preview([recovered.id], [], "codex", ""),
+    (e) => e.code === "SOURCE_REVIEW_REQUIRED",
+  );
+  const reviewPage = await context.newPage();
+  await reviewPage.goto(workbench.baseUrl);
+  await reviewPage.getByRole("button", { name: /^收集箱/ }).click();
+  await reviewPage
+    .getByRole("button", { name: /^未分类 \/ 历史收集 ·/ })
+    .click();
+  await reviewPage
+    .locator(".capture-card h3 button")
+    .filter({ hasText: "第 6 页" })
+    .click();
+  await reviewPage
+    .getByRole("button", { name: "核对来源", exact: true })
+    .click();
+  const dialog = reviewPage.getByRole("dialog", { name: "核对 XiReader 来源" });
+  await expect(dialog).toContainText("VDD = 1.2 V");
+  await expect(dialog).toContainText("VDD = 1.8 V");
+  const waiting = reviewPage.waitForEvent("popup");
+  await dialog.getByRole("button", { name: "打开 XiReader 原页" }).click();
+  const originalPage = await waiting;
+  await expect(originalPage).toHaveURL(
+    (url) =>
+      url.searchParams.get("page") === "6" && !url.searchParams.has("capture"),
+  );
+  await expect(
+    originalPage.locator('.pdf-paper[data-page="6"] .textLayer'),
+  ).toContainText("VDD = 1.2 V");
+  await originalPage.close();
+  assert.equal(
+    workbench.captures.reviews.inspect(recovered.id).status,
+    "conflict",
+  );
+  await dialog
+    .getByRole("button", { name: "我已核对原页，确认当前证据" })
+    .click();
+  await expect(dialog.getByRole("status")).toContainText("已人工核对当前证据");
+  await reviewPage.close();
+  assert.ok(
+    workbench.processing.preview([recovered.id], [], "codex", "").previewHash,
   );
   const notePath = `Paperdesk/Notes/${document.id}.md`,
     original = workbench.vault.read(notePath);
@@ -209,12 +272,15 @@ try {
       "original-PDF-unchanged",
       "same-vault-binding",
       "incomplete-image-waits",
+      "changed-voltage-rejected-before-import",
+      "restoration-retains-conflict",
+      "explicit-manual-review-on-page-six",
       "image-dedup-keeps-separate-ideas",
       "real-browser-source-page-return",
       "changed-PDF-return-denied",
       "offline-source-keeps-material",
     ],
-    materials: "synthetic three-page PDF",
+    materials: "synthetic six-page PDF",
     completedAt: new Date().toISOString(),
     browser: process.env.KWB_TEST_BROWSER || "chromium",
     headed: process.argv.includes("--headed"),

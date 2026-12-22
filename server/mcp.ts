@@ -61,6 +61,8 @@ async function api(route: string, body?: unknown) {
     (status.vault?.id || null) !== runtime.vaultId
   )
     throw new Error("当前工作台实例或知识库不匹配，请重新打开应用。");
+  if (route.startsWith("/mcp/") && !(status.features?.sourceReview >= 1))
+    throw new Error("请先更新萃思桌面服务以启用来源复核，再访问共享批次。");
   return route === "/status"
     ? {
         service: status.service,

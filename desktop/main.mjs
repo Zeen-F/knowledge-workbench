@@ -421,8 +421,8 @@ ipcMain.handle("capture:select", async (event, rect) => {
   }
 });
 const routes = {
-  GET: /^\/(status|notes|folders(?:\/trash)?|note|note-chat\/sessions(?:\/[^/?]+)?|history|relations|resolve-link|collection-tasks|captures|jobs|codex\/conversation|proposals|settings|settings\/codex-cli|settings\/antigravity-cli|paperdesk\/source)(?:\?.*)?$/,
-  POST: /^\/(refresh|notes(?:\/import)?|folders(?:\/(rename|trash|restore))?|note\/(move|title|trash|restore|optimize|optimize\/preview)|note-chat\/(context|sessions|sessions\/[^/]+\/(turns|stop))|history\/restore|assets|collection-tasks|collection-tasks\/state|captures|captures\/(document|trash|restore)|jobs|jobs\/preview|jobs\/[^/]+\/(run|pause|share)|proposals\/[^/]+\/(accept|reject|rebase|continue)|settings\/provider\/test)$/,
+  GET: /^\/(status|notes|folders(?:\/trash)?|note|note-chat\/sessions(?:\/[^/?]+)?|history|relations|resolve-link|collection-tasks|captures|jobs|codex\/conversation|proposals|settings|settings\/codex-cli|settings\/antigravity-cli|paperdesk\/(source|review|issues))(?:\?.*)?$/,
+  POST: /^\/(paperdesk\/review\/(open|confirm|preview|compare|cancel)|refresh|notes(?:\/import)?|folders(?:\/(rename|trash|restore))?|note\/(move|title|trash|restore|optimize|optimize\/preview)|note-chat\/(context|sessions|sessions\/[^/]+\/(turns|stop))|history\/restore|assets|collection-tasks|collection-tasks\/state|captures|captures\/(document|trash|restore)|jobs|jobs\/preview|jobs\/[^/]+\/(run|pause|share)|proposals\/[^/]+\/(accept|reject|rebase|continue)|settings\/provider\/test)$/,
   PUT: /^\/(note|draft|settings\/(provider|paperdesk|appearance|codex-cli|antigravity-cli)|proposals\/[^/]+)$/,
   DELETE: /^\/(draft|note-chat\/sessions\/[^/]+)$/,
 };

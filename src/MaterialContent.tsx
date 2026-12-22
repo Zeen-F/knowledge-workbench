@@ -67,6 +67,24 @@ export function MaterialContent({
         {materialKindLabel(capture.ref.kind)} ·{" "}
         {shortDate(capture.ref.capturedAt)}
       </p>
+      {capture.ref.aiAnswer &&
+        capture.reviewState &&
+        capture.reviewState !== "valid" && (
+          <p role="alert">
+            交换包、收件记录或笔记无法核对。请保留原文，核对 XiReader
+            的原回答和同步状态。
+          </p>
+        )}
+      {capture.ref.aiAnswer && (
+        <p className="material-provenance">
+          {capture.ref.aiAnswer.page
+            ? capture.ref.aiAnswer.documentTitle +
+              " · PDF 第 " +
+              capture.ref.aiAnswer.page +
+              " 页"
+            : "本轮未附带阅读上下文"}
+        </p>
+      )}
       {capture.ref.paperdesk && (
         <p className="material-provenance">
           {capture.ref.paperdesk.title} · PDF 第 {capture.ref.paperdesk.page} 页

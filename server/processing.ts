@@ -3,8 +3,6 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
   codexRootJob,
-  draftProposalSchema,
-  noteRevisionDraftSchema,
   noteRevisionResultSchema,
   storedProposalSchema,
   type BatchExecutor,
@@ -12,7 +10,6 @@ import {
   type BatchPreview,
   type CodexConversation,
   type CodexReviewInput,
-  type CodexRevisionComment,
   type DraftProposal,
   type Job,
   type LocalAiEngine,
@@ -21,11 +18,7 @@ import {
   type Provider,
 } from "../shared/contracts.ts";
 import { AppError, atomicWrite, digest, now, readUtf8, slug } from "./files.ts";
-import {
-  createLinkRewriter,
-  formatMarkdown,
-  parseMarkdown,
-} from "./markdown.ts";
+import { formatMarkdown, parseMarkdown } from "./markdown.ts";
 import { callProvider, type ModelImages } from "./provider.ts";
 import type { callCodexCli } from "./codex-cli.ts";
 import type { ReviewTurnProgress } from "./codex-review.ts";
@@ -35,12 +28,17 @@ import {
   optimizationImages,
 } from "./note-optimization-context.ts";
 import type { Vault } from "./vault.ts";
+import { addNoteDirectory, legacyChildNotes } from "./child-note-drafts.ts";
 import {
-  addNoteDirectory,
-  legacyChildNotes,
-  prepareChildNotes,
-  validateChildNotes,
-} from "./child-note-drafts.ts";
+  acceptReservedProposal,
+  type NoteLike,
+  type SaveManagedNote,
+} from "./proposal-acceptance.ts";
+import {
+  resolveRevisionComments,
+  validateProposalDraft,
+} from "./proposal-validation.ts";
+import { SourceUse, changedPreview } from "./source-use.ts";
 import type { Captures } from "./capture.ts";
 import {
   GENERAL_PROFILE,
@@ -49,31 +47,7 @@ import {
   snapshotResearchProfile,
 } from "../shared/research-profiles.ts";
 
-function revisionComments(markdown: string, comments?: CodexRevisionComment[]) {
-  const body = markdown.replace(/\r\n/g, "\n");
-  return comments?.map((comment, index) => {
-    const anchor = comment.anchor;
-    if (!anchor) return comment;
-    const text = anchor.text.replace(/\r\n/g, "\n");
-    let offset = anchor.offset;
-    if (!body.startsWith(text, offset)) {
-      offset = body.indexOf(text);
-      if (offset < 0 || body.indexOf(text, offset + 1) >= 0)
-        throw new AppError(
-          "第 " +
-            (index + 1) +
-            " 条意见的引用已变化，请编辑该条意见并重新引用。",
-          409,
-          "REVIEW_QUOTE_CHANGED",
-        );
-    }
-    const before = body.slice(0, offset);
-    const line = before.split("\n").length;
-    const column = offset - before.lastIndexOf("\n");
-    return { ...comment, anchor: { text, offset, line, column } };
-  });
-}
-
+const localCheckpoint = Symbol("local checkpoint");
 export class Processing {
   running = new Map<string, AbortController>();
   accepting = new Set<string>();
@@ -86,6 +60,26 @@ export class Processing {
     public callLocalAntigravity?: typeof callCodexCli,
     private readonly readAntigravityDefaults?: () => CodexOptions | undefined,
   ) {}
+  assertSources(snapshot: BatchSnapshot) {
+    const use = new SourceUse(this.captures.reviews);
+    use.batch(snapshot);
+    if (snapshot.codexFollowUp) {
+      const { base, proposalId } = snapshot.codexFollowUp;
+      use.draft(
+        base.markdown,
+        base.targetPath || this.getProposal(proposalId).path,
+      );
+    }
+  }
+  private checkedPreview(
+    data: Omit<BatchPreview, "previewHash">,
+  ): BatchPreview {
+    const checked = {
+      ...data,
+      ...new SourceUse(this.captures.reviews).batch(data, true),
+    };
+    return { ...checked, previewHash: digest(JSON.stringify(checked)) };
+  }
   private isLocalCli(executor: BatchExecutor): executor is LocalAiEngine {
     return executor === "codex-cli" || executor === "antigravity-cli";
   }
@@ -132,9 +126,6 @@ export class Processing {
         throw new AppError("材料已从收集箱删除，请先恢复后再整理", 409);
       return this.captures.snapshot(id);
     });
-    // Preview and final confirmation must refer to the actual immutable asset.
-    for (const source of sources)
-      if (source.ref.assetPath) this.captures.image(source.ref);
     const maxBatchText = executor === "api" ? 500000 : 1500000;
     if (sources.reduce((sum, s) => sum + s.text.length, 0) > maxBatchText)
       throw new AppError("材料文字过多，请分成较小的批次");
@@ -159,7 +150,11 @@ export class Processing {
       references,
       ...(researchProfile ? { researchProfile } : {}),
     };
-    return { ...data, previewHash: digest(JSON.stringify(data)) };
+    const preview = this.checkedPreview(data);
+    for (const source of sources)
+      if (source.ref.assetPath && !source.ref.transferId)
+        this.captures.image(source.ref);
+    return preview;
   }
   create(
     sourceIds: string[],
@@ -238,7 +233,7 @@ export class Processing {
     const researchProfile = input.researchProfile
       ? snapshotResearchProfile(input.researchProfile)
       : undefined;
-    const data = {
+    const data: Omit<BatchPreview, "previewHash"> = {
       executor,
       ...(codexOptions ? { codexOptions } : {}),
       ...(researchProfile ? { researchProfile } : {}),
@@ -254,7 +249,7 @@ export class Processing {
             : ("concept" as const),
       },
     };
-    return { ...data, previewHash: digest(JSON.stringify(data)) };
+    return this.checkedPreview(data);
   }
   createNoteOptimization(
     input: NoteOptimizationInput,
@@ -289,6 +284,11 @@ export class Processing {
   ) {
     const proposal = this.getProposal(proposalId);
     const job = this.get(proposal.jobId);
+    this.assertSources(job.snapshot);
+    new SourceUse(this.captures.reviews).draft(
+      proposal.markdown,
+      proposal.targetPath || proposal.path,
+    );
     const targetExecutor: LocalAiEngine =
       review?.executor ??
       (job.executor === "antigravity-cli" ? "antigravity-cli" : "codex-cli");
@@ -307,7 +307,10 @@ export class Processing {
         (followUp?.quote || "") !== (review?.quote || "") ||
         JSON.stringify(followUp?.comments) !==
           JSON.stringify(
-            revisionComments(followUp?.base.markdown || "", review?.comments),
+            resolveRevisionComments(
+              followUp?.base.markdown || "",
+              review?.comments,
+            ),
           ) ||
         (review?.codexOptions &&
           JSON.stringify(prior.snapshot.codexOptions) !==
@@ -339,7 +342,10 @@ export class Processing {
         409,
         "VERSION_CONFLICT",
       );
-    const comments = revisionComments(proposal.markdown, review?.comments);
+    const comments = resolveRevisionComments(
+      proposal.markdown,
+      review?.comments,
+    );
     const rootJobId = codexRootJob(job);
     if (
       this.vault.db
@@ -419,6 +425,8 @@ export class Processing {
     id: string,
     selection?: unknown,
   ) {
+    if (data.sourceChecks && !data.codexFollowUp && !expectedPreviewHash)
+      changedPreview();
     if (
       expectedPreviewHash !== undefined &&
       expectedPreviewHash !== previewHash
@@ -607,6 +615,14 @@ export class Processing {
     if (this.isLocalCli(job.executor)) this.localRunner(job.executor);
     if (this.running.has(id)) return this.get(id);
     if (["completed", "review"].includes(job.state)) return job;
+    // A saved model response may still be recovered locally. The dispatch
+    // guard below also covers regeneration after a corrupt checkpoint.
+    const response = path.join(this.vault.dataDir, "responses", id);
+    if (
+      !fs.existsSync(response + ".json") &&
+      !fs.existsSync(response + ".commit.json")
+    )
+      this.assertSources(job.snapshot);
     const followUp = job.snapshot.codexFollowUp;
     if (followUp && followUp.mode !== "chat") {
       const draft = this.getProposal(followUp.proposalId);
@@ -648,6 +664,7 @@ export class Processing {
       const followUp = job.snapshot.codexFollowUp;
       const generate = async (prompt: string, images: ModelImages = []) => {
         controller.signal.throwIfAborted();
+        this.assertSources(job.snapshot);
         if (this.isLocalCli(job.executor)) {
           const executor = job.executor;
           return this.localRunner(executor)(
@@ -705,6 +722,7 @@ export class Processing {
           );
         }
         provider ||= await this.getProvider();
+        this.assertSources(job.snapshot);
         return callProvider(
           provider,
           prompt,
@@ -977,6 +995,7 @@ export class Processing {
           `${job.id}:${job.executor}:${index}`,
           checkpoint.drafts[index],
           job.snapshot.inputHash,
+          localCheckpoint,
         );
         checkpoint.committed[index] = p.id;
         atomicWrite(commitFile, JSON.stringify(checkpoint));
@@ -1003,61 +1022,17 @@ export class Processing {
     }
   }
   validateProposal(job: Job, input: unknown) {
-    const revision = job.snapshot.noteRevision;
-    if (revision) {
-      const proposal = noteRevisionDraftSchema.parse(input);
-      if (
-        proposal.targetPath !== revision.path ||
-        proposal.baseHash !==
-          (job.snapshot.codexFollowUp?.base.baseHash || revision.hash)
-      )
-        throw new AppError("优化草稿与确认的目标笔记版本不一致", 409);
-      if (!parseMarkdown(proposal.markdown).body.trim())
-        throw new AppError("优化草稿缺少正文", 502);
-      validateChildNotes(proposal.markdown, proposal.childNotes);
-      if (revision.annotations?.length) {
-        const required = new Set(revision.annotations.map((item) => item.line));
-        const results = proposal.annotationResponses || [];
-        if (
-          results.length !== required.size ||
-          results.some((item) => !required.delete(item.line))
-        )
-          throw new AppError(
-            "Codex 的结果漏掉了部分批注回应。原始结果已保留，可重试。",
-            502,
-            "ANNOTATIONS_INCOMPLETE",
-          );
-      }
-      return proposal;
-    }
-    const proposal = draftProposalSchema.parse(input);
-    parseMarkdown(proposal.markdown);
-    validateChildNotes(proposal.markdown, proposal.childNotes);
-    if (
-      proposal.sourceIds.some(
-        (id) => !job.snapshot.sources.some((s) => s.id === id),
-      )
-    )
-      throw new AppError("草稿包含本批之外的来源");
-    if (proposal.action === "amend") {
-      const base = job.snapshot.codexFollowUp?.base;
-      const targets =
-        base?.action === "amend"
-          ? [{ path: base.targetPath, hash: base.baseHash }]
-          : job.snapshot.references;
-      if (
-        !targets.some(
-          (note) =>
-            note.path === proposal.targetPath &&
-            note.hash === proposal.baseHash,
-        )
-      )
-        throw new AppError("修改目标或原版本不在已确认的交接范围内");
-    }
-    return proposal;
+    return validateProposalDraft(job, input);
   }
-  submit(jobId: string, requestId: string, input: unknown, inputHash: string) {
+  submit(
+    jobId: string,
+    requestId: string,
+    input: unknown,
+    inputHash: string,
+    checkpoint?: typeof localCheckpoint,
+  ) {
     const job = this.get(jobId);
+    if (checkpoint !== localCheckpoint) this.assertSources(job.snapshot);
     if (job.snapshot.inputHash !== inputHash)
       throw new AppError("批次快照版本不匹配", 409);
     if (!["shared", "running", "review", "failed"].includes(job.state))
@@ -1078,6 +1053,11 @@ export class Processing {
     const hex = digest(jobId + ":" + requestId),
       id = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`,
       relative = `${this.vault.managed}/Drafts/${slug(proposal.title)}--${id.slice(0, 8)}.md`;
+    if (checkpoint !== localCheckpoint)
+      new SourceUse(this.captures.reviews).draft(
+        proposal.markdown,
+        proposal.targetPath || relative,
+      );
     const submissionFile = path.join(
       this.vault.dataDir,
       "submissions",
@@ -1155,7 +1135,13 @@ export class Processing {
     this.vault.index(relative);
     return this.getProposal(id);
   }
-  proposal(row: any): Proposal {
+  proposal(
+    row: any,
+    precomputedRevisions?: Map<
+      string,
+      { supersededBy?: string; revising?: boolean }
+    >,
+  ): Proposal {
     const note = this.vault.read(row.path);
     const state = note.metadata.kb_review_state;
     const identity = note.metadata.kb_proposal as any;
@@ -1166,7 +1152,15 @@ export class Processing {
       identity?.jobId !== row.job_id
     )
       throw new AppError("草稿身份或审核状态无效，请先修复 Markdown", 409);
-    if (!this.accepting.has(row.id)) {
+    const nextState = String(state);
+    const nextAcceptedPath = note.metadata.kb_accepted_path
+      ? String(note.metadata.kb_accepted_path)
+      : null;
+    if (
+      !this.accepting.has(row.id) &&
+      (row.status !== nextState ||
+        (row.accepted_path ?? null) !== nextAcceptedPath)
+    ) {
       // Markdown owns review decisions; SQLite only caches an observed version.
       if (digest(readUtf8(this.vault.absolute(row.path))) !== note.hash)
         throw new AppError(
@@ -1178,17 +1172,14 @@ export class Processing {
         .prepare(
           "UPDATE proposals SET status=?,accepted_path=? WHERE id=? AND status=? AND body=?",
         )
-        .run(
-          String(state),
-          note.metadata.kb_accepted_path
-            ? String(note.metadata.kb_accepted_path)
-            : null,
-          row.id,
-          row.status,
-          row.body,
-        );
+        .run(nextState, nextAcceptedPath, row.id, row.status, row.body);
     }
-    const subsequent = state === "pending" ? this.revisionsAfter(row.id) : {};
+    const subsequent =
+      state === "pending"
+        ? precomputedRevisions
+          ? (precomputedRevisions.get(row.id) ?? {})
+          : this.revisionsAfter(row.id)
+        : {};
     const stored = JSON.parse(row.body);
     const markdown = parseMarkdown(note.content).body;
     const converted =
@@ -1226,18 +1217,46 @@ export class Processing {
   } {
     const next = this.vault.db
       .prepare(
-        "SELECT p.id FROM proposals p JOIN jobs j ON p.job_id=j.id WHERE json_extract(j.snapshot,'$.codexFollowUp.proposalId')=? AND p.status<>'rejected' ORDER BY p.rowid DESC LIMIT 1",
+        "SELECT p.id FROM proposals p JOIN jobs j ON p.job_id=j.id WHERE instr(j.snapshot,'codexFollowUp')>0 AND json_extract(j.snapshot,'$.codexFollowUp.proposalId')=? AND p.status<>'rejected' ORDER BY p.rowid DESC LIMIT 1",
       )
       .get(id) as { id: string } | undefined;
     const active = this.vault.db
       .prepare(
-        "SELECT 1 FROM jobs WHERE json_extract(snapshot,'$.codexFollowUp.proposalId')=? AND COALESCE(json_extract(snapshot,'$.codexFollowUp.mode'),'revision')='revision' AND state IN ('queued','running') LIMIT 1",
+        "SELECT 1 FROM jobs WHERE instr(snapshot,'codexFollowUp')>0 AND json_extract(snapshot,'$.codexFollowUp.proposalId')=? AND COALESCE(json_extract(snapshot,'$.codexFollowUp.mode'),'revision')='revision' AND state IN ('queued','running') LIMIT 1",
       )
       .get(id);
     return {
       ...(next ? { supersededBy: next.id } : {}),
       ...(active ? { revising: true } : {}),
     };
+  }
+  private allRevisionsAfter(): Map<
+    string,
+    { supersededBy?: string; revising?: boolean }
+  > {
+    const map = new Map<
+      string,
+      { supersededBy?: string; revising?: boolean }
+    >();
+    const supersededRows = this.vault.db
+      .prepare(
+        "SELECT json_extract(j.snapshot,'$.codexFollowUp.proposalId') AS base_id, p.id FROM proposals p JOIN jobs j ON p.job_id=j.id WHERE instr(j.snapshot,'codexFollowUp')>0 AND p.status<>'rejected' ORDER BY p.rowid ASC",
+      )
+      .all() as { base_id: string | null; id: string }[];
+    for (const r of supersededRows) {
+      if (!r.base_id) continue;
+      map.set(r.base_id, { ...(map.get(r.base_id) ?? {}), supersededBy: r.id });
+    }
+    const activeRows = this.vault.db
+      .prepare(
+        "SELECT DISTINCT json_extract(snapshot,'$.codexFollowUp.proposalId') AS base_id FROM jobs WHERE instr(snapshot,'codexFollowUp')>0 AND COALESCE(json_extract(snapshot,'$.codexFollowUp.mode'),'revision')='revision' AND state IN ('queued','running')",
+      )
+      .all() as { base_id: string | null }[];
+    for (const r of activeRows) {
+      if (!r.base_id) continue;
+      map.set(r.base_id, { ...(map.get(r.base_id) ?? {}), revising: true });
+    }
+    return map;
   }
   private assertCurrentDraft(proposal: Proposal) {
     if (proposal.supersededBy)
@@ -1253,13 +1272,14 @@ export class Processing {
     return this.proposal(r);
   }
   proposals() {
-    return (
-      this.vault.db
-        .prepare("SELECT * FROM proposals ORDER BY rowid DESC")
-        .all() as any[]
-    ).map((r) => {
+    const rows = this.vault.db
+      .prepare("SELECT * FROM proposals ORDER BY rowid DESC")
+      .all() as any[];
+    if (!rows.length) return [];
+    const revisions = this.allRevisionsAfter();
+    return rows.map((r) => {
       try {
-        return this.proposal(r);
+        return this.proposal(r, revisions);
       } catch {
         return {
           ...JSON.parse(r.body),
@@ -1269,17 +1289,21 @@ export class Processing {
           path: r.path,
           draftHash: "",
           unavailable: "草稿文件暂不可读，记录保留；请等待文件可用后再审核。",
-          ...this.revisionsAfter(r.id),
+          ...(revisions.get(r.id) ?? {}),
         } as Proposal;
       }
     });
   }
-  rebuildProposals() {
-    for (const n of this.vault
-      .list()
-      .filter(
-        (n) => !n.missing && n.path.startsWith(`${this.vault.managed}/Drafts/`),
-      )) {
+  rebuildProposals(changed?: { id: string; path: string }[]) {
+    const drafts =
+      changed ??
+      this.vault
+        .list()
+        .filter(
+          (n) =>
+            !n.missing && n.path.startsWith(`${this.vault.managed}/Drafts/`),
+        );
+    for (const n of drafts) {
       try {
         const doc = this.vault.read(n.path),
           p = doc.metadata.kb_proposal as any;
@@ -1384,343 +1408,24 @@ export class Processing {
   async acceptReserved(
     id: string,
     markdown: string,
-    saveManaged: (
-      path: string,
-      text: string,
-      hash: string,
-    ) => Promise<NoteLike>,
+    saveManaged: SaveManagedNote,
     expectedDraftHash?: string,
     folder?: string,
-  ) {
-    const p = this.getProposal(id);
-    if (p.status === "accepted") return { path: p.acceptedPath };
-    if (p.status !== "pending") throw new AppError("草稿已经退回", 409);
-    if (!markdown.trim() || markdown.length > 500000)
-      throw new AppError("草稿正文为空或过长");
-    const draft = this.vault.read(p.path),
-      parsed = parseMarkdown(draft.content);
-    if (expectedDraftHash && draft.hash !== expectedDraftHash)
-      throw new AppError(
-        "草稿在其他窗口中发生修改，请重新打开并核对。",
-        409,
-        "VERSION_CONFLICT",
-      );
-    let edited = parseMarkdown(markdown);
-    const batch = this.get(p.jobId).snapshot;
-    const revision = batch.noteRevision;
-    if (
-      revision &&
-      (p.action !== "amend" ||
-        p.targetPath !== revision.path ||
-        p.sourceIds.length)
-    )
-      throw new AppError("优化草稿与确认的目标笔记不一致", 409);
-    const snapshots = batch.sources.filter((s) => p.sourceIds.includes(s.id));
-    if (snapshots.length !== new Set(p.sourceIds).size)
-      throw new AppError("来源不在原始批次内", 409, "SOURCE_UNAVAILABLE");
-    let sources: string[] = [];
-    if (!revision) {
-      if (!snapshots.length)
-        throw new AppError("缺少原始材料快照", 409, "SOURCE_UNAVAILABLE");
-      this.vault.scan();
-      if (this.vault.warnings.length)
-        throw new AppError(
-          "来源索引尚未完整读取，请等待文件可用后重试",
-          409,
-          "SOURCE_UNAVAILABLE",
-        );
-      const candidates = this.vault
-        .list()
-        .filter((n) => !n.missing)
-        .map((n) => this.vault.read(n.path));
-      sources = snapshots.map((s) => {
-        const matches = candidates.filter(
-          (n) => (n.metadata.kb_source as any)?.id === s.id,
-        );
-        if (matches.length !== 1)
-          throw new AppError(
-            `来源 ${s.ref.title} ${matches.length ? "身份存在歧义" : "暂不可用"}；请修复后重试`,
-            409,
-            "SOURCE_UNAVAILABLE",
-          );
-        return matches[0].path;
-      });
-    }
-    const receipt = path.join(
-      this.vault.dataDir,
-      "acceptances",
-      p.id + ".json",
+  ): Promise<NoteLike | { path: string | undefined }> {
+    return acceptReservedProposal(
+      {
+        vault: this.vault,
+        captures: this.captures,
+        getJob: (jobId) => this.get(jobId),
+        getProposal: (proposalId) => this.getProposal(proposalId),
+        assertSources: (snapshot) => this.assertSources(snapshot),
+      },
+      id,
+      markdown,
+      saveManaged,
+      expectedDraftHash,
+      folder,
     );
-    let intent: any = fs.existsSync(receipt)
-      ? JSON.parse(readUtf8(receipt))
-      : null;
-    const target =
-      p.action === "amend"
-        ? p.targetPath!
-        : (intent?.target ?? this.vault.newNotePath(p.title, p.id, folder));
-    const current = fs.existsSync(this.vault.absolute(target))
-      ? this.vault.read(target)
-      : null;
-    const currentText =
-      current?.owner === "paperdesk" ? current.body : current?.content;
-    if (revision && current?.owner === "paperdesk")
-      throw new AppError("请在纸间管理文献笔记", 409, "PAPERDESK_REQUIRED");
-    // Do not record an acceptance intent before the target passes its version check.
-    if (
-      p.action === "amend" &&
-      current?.hash !== p.baseHash &&
-      !(intent && currentText === intent.final)
-    )
-      throw new AppError(
-        "目标笔记已有新版本，请对照差异后重新确认修订基准。",
-        409,
-        "VERSION_CONFLICT",
-      );
-    if (
-      intent &&
-      intent.markdown !== markdown &&
-      !intent.children?.some((child: { path: string }) =>
-        fs.existsSync(this.vault.absolute(child.path)),
-      ) &&
-      ((!current && p.action === "create") || current?.hash === p.baseHash)
-    ) {
-      atomicWrite(
-        receipt + ".superseded-" + Date.now() + ".json",
-        JSON.stringify(intent),
-      );
-      intent = null;
-    }
-    const recovering = Boolean(intent);
-    if (intent && intent.markdown !== markdown)
-      throw new AppError(
-        "上次保存已开始，请先用上次审核内容完成恢复，再编辑正式笔记。",
-        409,
-        "ACCEPT_IN_PROGRESS",
-      );
-    const relocate =
-      !intent && p.action === "create"
-        ? createLinkRewriter(p.path, target, this.vault.linkPaths())
-        : undefined;
-    const children = !intent
-      ? prepareChildNotes(
-          this.vault,
-          p.id,
-          target,
-          relocate ? relocate(markdown, p.path) : markdown,
-          relocate
-            ? p.childNotes?.map((child) => ({
-                ...child,
-                markdown: relocate(child.markdown, p.path),
-              }))
-            : p.childNotes,
-          p.legacyChildren,
-        )
-      : undefined;
-    const effectiveMarkdown = children
-      ? revision
-        ? addNoteDirectory(children.markdown)
-        : children.markdown
-      : markdown;
-    if (effectiveMarkdown !== markdown)
-      edited = parseMarkdown(effectiveMarkdown);
-    let final = effectiveMarkdown;
-    if (p.action === "create") {
-      const doc = edited;
-      final = formatMarkdown(
-        {
-          ...doc.metadata,
-          title: p.title,
-          note_type: p.noteType,
-          domain: doc.metadata.domain || "shared",
-          status: "working",
-          source: sources.map((s) => `[[${s}]]`),
-          tags: doc.metadata.tags || [],
-          kb_id: p.id,
-          kb_reviewed_at: now(),
-          kb_proposal_id: p.id,
-          kb_unresolved: p.unresolved,
-          kb_source_snapshots: snapshots.map(
-            ({ id, path, version, ref, text }) => ({
-              id,
-              path,
-              version,
-              ref,
-              text:
-                text.length > 4000
-                  ? text.slice(0, 4000) + "\n...[完整正文保留于来源笔记]"
-                  : text,
-            }),
-          ),
-        },
-        doc.body +
-          `\n\n## 材料来源\n\n${sources.map((s) => `- [[${s}]]`).join("\n")}\n`,
-      );
-    }
-    if (revision) {
-      if (!edited.body.trim()) throw new AppError("优化草稿缺少正文");
-      const original = current!.content;
-      const { frontmatter } = parseMarkdown(original);
-      const newline = original.includes("\r\n") ? "\r\n" : "\n";
-      const header =
-        frontmatter || (original.startsWith("\uFEFF") ? "\uFEFF" : "");
-      const separator =
-        frontmatter && !frontmatter.endsWith("\n") ? newline : "";
-      final =
-        header +
-        separator +
-        edited.body.replace(/^\uFEFF/, "").replace(/\r?\n/g, newline);
-      if (
-        current?.draft &&
-        current.draft.content !== original &&
-        current.draft.content !== intent?.final
-      )
-        throw new AppError("请先处理目标笔记的未保存草稿", 409);
-    } else if (p.action === "amend" && current?.owner !== "paperdesk") {
-      const doc = edited,
-        original = current!.metadata;
-      const values = (v: unknown): unknown[] =>
-        v === undefined ? [] : Array.isArray(v) ? v : [v];
-      final = formatMarkdown(
-        {
-          ...doc.metadata,
-          ...original,
-          kb_id: current!.id,
-          status: "working",
-          source: [
-            ...new Set([
-              ...values(original.source),
-              ...sources.map((s) => `[[${s}]]`),
-            ]),
-          ],
-          kb_unresolved: [
-            ...new Set([...values(original.kb_unresolved), ...p.unresolved]),
-          ],
-          kb_source_snapshots: [
-            ...values(original.kb_source_snapshots),
-            ...snapshots.map(({ id, path, version, ref, text }) => ({
-              id,
-              path,
-              version,
-              ref,
-              text:
-                text.length > 4000
-                  ? text.slice(0, 4000) + "\n...[完整正文保留于来源笔记]"
-                  : text,
-            })),
-          ],
-          kb_proposal_id: p.id,
-          kb_reviewed_at: now(),
-        },
-        doc.body,
-      );
-    }
-    if (!intent) {
-      intent = {
-        target,
-        markdown,
-        final,
-        children: children?.children,
-        baseHash: p.baseHash,
-        createdAt: now(),
-      };
-      atomicWrite(receipt, JSON.stringify(intent));
-    }
-    const childFiles: { path: string; content: string }[] =
-      intent.children || [];
-    for (const child of childFiles) {
-      const file = this.vault.absolute(child.path);
-      if (fs.existsSync(file) && readUtf8(file) !== child.content)
-        throw new AppError("子笔记位置已被占用，请保留恢复记录并核对。", 409);
-    }
-    const created: typeof childFiles = [];
-    let note: NoteLike;
-    try {
-      for (const child of childFiles) {
-        const file = this.vault.absolute(child.path);
-        if (fs.existsSync(file)) continue;
-        atomicWrite(file, child.content, true);
-        created.push(child);
-      }
-      if (p.interactiveAttachments?.length) {
-        const targetDir = path.posix.dirname(target);
-        for (const attachment of p.interactiveAttachments) {
-          const destRel =
-            targetDir && targetDir !== "."
-              ? `${targetDir}/${attachment.filename}`
-              : attachment.filename;
-          atomicWrite(
-            this.vault.absolute(destRel),
-            Buffer.from(attachment.html, "utf-8"),
-          );
-        }
-      }
-      if (fs.existsSync(this.vault.absolute(target))) {
-        const current = this.vault.read(target),
-          currentText =
-            current.owner === "paperdesk" ? current.body : current.content;
-        if (recovering && currentText === intent.final) note = current;
-        else if (p.action === "amend")
-          note = await saveManaged(target, intent.final, p.baseHash!);
-        else
-          throw new AppError(
-            "目标位置已有不同内容，请核对恢复记录",
-            409,
-            "VERSION_CONFLICT",
-          );
-      } else if (p.action === "create") {
-        atomicWrite(this.vault.absolute(target), intent.final, true);
-        note = this.vault.index(target);
-      } else throw new AppError("目标笔记暂不可读，草稿已保留", 409);
-    } catch (error) {
-      // Clean up only this attempt's unchanged outputs if the parent did not
-      // commit. A durable receipt keeps all other partial cases recoverable.
-      try {
-        const file = this.vault.absolute(target);
-        const parentUnchanged = current
-          ? this.vault.read(target).hash === current.hash &&
-            currentText !== intent.final
-          : !fs.existsSync(file);
-        if (parentUnchanged)
-          for (const child of created) {
-            const childFile = this.vault.absolute(child.path);
-            if (readUtf8(childFile) === child.content) fs.unlinkSync(childFile);
-          }
-      } catch {
-        /* Do not remove files whose version or ownership cannot be verified. */
-      }
-      throw error;
-    }
-    for (const child of childFiles) this.vault.index(child.path);
-    this.vault.save(
-      p.path,
-      formatMarkdown(
-        {
-          ...parsed.metadata,
-          kb_review_state: "accepted",
-          kb_accepted_path: note.path,
-        },
-        markdown,
-      ),
-      draft.hash,
-    );
-    this.vault.db
-      .prepare(
-        "UPDATE proposals SET status='accepted',accepted_path=? WHERE id=?",
-      )
-      .run(note.path, id);
-    atomicWrite(
-      receipt,
-      JSON.stringify({ ...intent, state: "completed", completedAt: now() }),
-    );
-    if (
-      !this.vault.db
-        .prepare("SELECT id FROM proposals WHERE job_id=? AND status='pending'")
-        .get(p.jobId)
-    )
-      this.vault.db
-        .prepare("UPDATE jobs SET state='completed' WHERE id=?")
-        .run(p.jobId);
-    return note;
   }
   rebase(id: string, expectedDraftHash: string, targetHash: string) {
     this.assertIdle(id);
@@ -1786,4 +1491,3 @@ export class Processing {
     return this.getProposal(id);
   }
 }
-type NoteLike = { path: string; hash?: string };

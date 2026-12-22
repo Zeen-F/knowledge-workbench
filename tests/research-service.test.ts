@@ -5,7 +5,7 @@ import path from "node:path";
 import os from "node:os";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { randomUUID } from "node:crypto";
+import { packageFile } from "./synthetic-packet.ts";
 import { startService } from "../server/app.ts";
 import { callProvider } from "../server/provider.ts";
 import {
@@ -42,21 +42,14 @@ const selected = { id: "analog-ic-research", focus: "experiment" } as const;
 
 test("preview is read-only; confirmed batch freezes profile, page, selected sources and reference versions", async (t) => {
   const { service, request } = await fixture(t);
-  const c = service.captures!.add({
-    title: "Synthetic LDO",
-    text: "原文：PM=60。用户假设：全负载稳定？",
-    ref: {
-      kind: "paperdesk",
-      paperdesk: {
-        documentId: randomUUID(),
-        title: "Synthetic only",
-        pdfSha256: "a".repeat(64),
-        page: 7,
-        rects: [],
-        quote: "原文结论",
-      },
-    },
+  packageFile(service.vault!.root, {
+    title: "Synthetic only",
+    page: 7,
+    quote: "原文结论",
+    comment: "原文：PM=60。用户假设：全负载稳定？",
   });
+  service.captures!.importPaperdesk();
+  const c = service.captures!.list()[0];
   const unselected = service.captures!.add({
     title: "未共享材料",
     text: "DO_NOT_SHARE_SENTINEL",
@@ -98,7 +91,15 @@ test("preview is read-only; confirmed batch freezes profile, page, selected sour
   assert.deepEqual(shared.researchProfile, preview.researchProfile);
   assert.equal(JSON.stringify(shared).includes(unselected.id), false);
   // Later global choice never rewrites the immutable research batch.
-  service.processing!.create([c.id], [], "codex", "通用");
+  const general = service.processing!.preview([c.id], [], "codex", "通用");
+  service.processing!.create(
+    [c.id],
+    [],
+    "codex",
+    "通用",
+    undefined,
+    general.previewHash,
+  );
   assert.deepEqual(
     service.processing!.get(job.id).snapshot.researchProfile,
     preview.researchProfile,

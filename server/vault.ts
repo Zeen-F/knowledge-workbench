@@ -99,8 +99,13 @@ export class Vault {
   dataDir: string;
   db: DatabaseSync;
   warnings: string[] = [];
+  folderRevision = 0;
+  draftRevision = 0;
+  private knownFolders = new Set<string>();
+  private unreadableDrafts = new Set<string>();
   private scanSignatures = new Map<string, string>();
   private scanAuditOffset = 0;
+  private linkPathsCache: { paths: string[]; at: number } | null = null;
   private rebuildRelations: boolean;
   private ftsRows = new Map<string, (number | bigint)[]>();
   private ftsDataVersion = -1;
@@ -179,11 +184,23 @@ export class Vault {
     // Also reject junctions that point at another folder inside the parent vault.
     return safePath(this.scope, portable(path.relative(this.scope, file)));
   }
-  linkPaths(): string[] {
+  private invalidateLinkPaths() {
+    this.linkPathsCache = null;
+  }
+  linkPaths(options: { fresh?: boolean } = {}): string[] {
     if (!this.scopePath)
-      return this.list()
-        .filter((note) => !note.missing)
-        .map((note) => note.path);
+      return (
+        this.db.prepare("SELECT path FROM notes WHERE missing=0").all() as {
+          path: string;
+        }[]
+      ).map((row) => row.path);
+    const nowMs = Date.now();
+    if (
+      !options.fresh &&
+      this.linkPathsCache &&
+      nowMs - this.linkPathsCache.at < 5000
+    )
+      return [...this.linkPathsCache.paths];
     // A short wiki name keeps the parent vault's meaning. Only enumerate names
     // outside the chosen folder; never read/index their Markdown bodies.
     const paths: string[] = [];
@@ -226,7 +243,8 @@ export class Vault {
       }
     };
     walk(this.root);
-    return paths;
+    this.linkPathsCache = { paths, at: nowMs };
+    return [...paths];
   }
   resolveLink(target: string, from: string, style: "wiki" | "markdown") {
     this.absolute(from);
@@ -314,6 +332,8 @@ export class Vault {
         throw new AppError("此处已有同名文件或文件夹", 409);
       throw error;
     }
+    this.knownFolders.add(folder);
+    this.folderRevision++;
     return { path: folder };
   }
   private userFolder(folder: string) {
@@ -465,6 +485,10 @@ export class Vault {
     this.db
       .prepare("UPDATE notes SET missing=1 WHERE instr(path,?)=1")
       .run(folder + "/");
+    for (const name of this.knownFolders)
+      if (inFolder(name, folder)) this.knownFolders.delete(name);
+    this.folderRevision++;
+    this.invalidateLinkPaths();
     return receipt;
   }
   restoreFolder(receipt: DeletedFolder) {
@@ -506,7 +530,12 @@ export class Vault {
     if (snapshot.files) {
       this.scan({ incremental: true });
       const moving = this.folderNotes(from);
-      const rewrite = createLinkRewriter(from, to, this.linkPaths(), true);
+      const rewrite = createLinkRewriter(
+        from,
+        to,
+        this.linkPaths({ fresh: true }),
+        true,
+      );
       for (const summary of this.list()) {
         if (summary.missing || summary.owner === "paperdesk") continue;
         const note = this.read(summary.path);
@@ -686,6 +715,7 @@ export class Vault {
     return result;
   }
   index(relative: string) {
+    this.invalidateLinkPaths();
     const n = this.read(relative);
     this.db
       .prepare(
@@ -735,7 +765,26 @@ export class Vault {
           .prepare("INSERT OR IGNORE INTO relations VALUES(?,?,?)")
           .run(relative, String(target), key);
     if (n.metadata.kb_source) {
-      const ref = sourceRefSchema.parse(n.metadata.kb_source);
+      const parsedRef = sourceRefSchema.safeParse(n.metadata.kb_source);
+      // Invalid, edited metadata must not erase the prior index binding or
+      // prevent a user from saving a repair to the Markdown.
+      if (!parsedRef.success) return n;
+      const ref = parsedRef.data;
+      const owner =
+        ref.transferId &&
+        this.db
+          .prepare("SELECT id FROM sources WHERE transfer_id=? AND id<>?")
+          .get(ref.transferId, ref.id);
+      if (owner) return n;
+      const existing = this.db
+        .prepare("SELECT path,transfer_id FROM sources WHERE id=?")
+        .get(ref.id);
+      if (
+        existing?.transfer_id &&
+        existing.path !== relative &&
+        fs.existsSync(this.absolute(String(existing.path)))
+      )
+        return n;
       this.db
         .prepare(
           "INSERT INTO sources(id,path,ref,text,transfer_id) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET path=excluded.path,ref=excluded.ref,text=excluded.text",
@@ -799,14 +848,24 @@ export class Vault {
     }
     return n;
   }
-  scan(options: { incremental?: boolean; auditLimit?: number } = {}) {
+  scan(
+    options: {
+      incremental?: boolean;
+      auditLimit?: number;
+      background?: boolean;
+    } = {},
+  ) {
     this.warnings = [];
+    this.invalidateLinkPaths();
+    const folders = new Set<string>();
+    const changedDrafts: { id: string; path: string }[] = [];
+    const draftRoot = this.managed + "/Drafts/";
     const seen = new Set<string>();
     let complete = true;
     const candidates: { file: string; relative: string }[] = [];
     const oldNotes = new Map(
       (
-        this.db.prepare("SELECT path,hash,missing FROM notes").all() as Row[]
+        this.db.prepare("SELECT path,id,hash,missing FROM notes").all() as Row[]
       ).map((row) => [row.path, row]),
     );
     const restore = this.db.prepare("UPDATE notes SET missing=0 WHERE path=?");
@@ -840,6 +899,12 @@ export class Vault {
         )
           continue;
         if (e.isDirectory()) {
+          if (
+            relative !== this.managed &&
+            isNoteFolder(relative, this.managed) &&
+            relativePathSchema.safeParse(relative).success
+          )
+            folders.add(relative);
           walk(file);
           continue;
         }
@@ -855,9 +920,22 @@ export class Vault {
       }
     };
     walk(this.scope);
+    if (
+      complete &&
+      (folders.size !== this.knownFolders.size ||
+        [...folders].some((name) => !this.knownFolders.has(name)))
+    ) {
+      this.knownFolders = folders;
+      this.folderRevision++;
+    }
+    // Always stat every candidate. Spread the extra hash checks for unchanged
+    // files over twelve 5s ticks, keeping the original ceiling for large vaults.
+    const budget = options.background
+      ? Math.min(128, Math.ceil(candidates.length / 12))
+      : 128;
     const auditLimit = Math.max(
       1,
-      Math.min(1024, Math.floor(options.auditLimit || 128)),
+      Math.min(1024, Math.floor(options.auditLimit ?? budget)),
     );
     const auditStart = this.scanAuditOffset % Math.max(1, candidates.length);
     const audited = new Set<string>();
@@ -870,7 +948,7 @@ export class Vault {
         const before = this.fileSignature(file),
           old = oldNotes.get(relative);
         if (
-          options.incremental &&
+          (options.background || options.incremental) &&
           !this.rebuildRelations &&
           old &&
           !old.missing &&
@@ -885,6 +963,12 @@ export class Vault {
             ? this.index(relative)
             : null;
         if (!indexed && old?.missing) restore.run(relative);
+        if (relative.startsWith(draftRoot)) {
+          const recovered = this.unreadableDrafts.delete(relative);
+          if (recovered) this.draftRevision++;
+          if (indexed || old?.missing || recovered)
+            changedDrafts.push({ path: relative, id: indexed?.id ?? old!.id });
+        }
         const after = this.fileSignature(file);
         // A file changed during read/index: do not cache it as verified. Actual
         // save/move checks always read and hash disk independently of this cache.
@@ -893,20 +977,29 @@ export class Vault {
         else this.scanSignatures.delete(relative);
       } catch {
         this.scanSignatures.delete(relative);
+        if (
+          relative.startsWith(draftRoot) &&
+          !this.unreadableDrafts.has(relative)
+        ) {
+          this.unreadableDrafts.add(relative);
+          this.draftRevision++;
+        }
         complete = false;
         this.warnings.push(`文件暂不可读，保留旧索引：${relative}`);
       }
     }
     for (const relative of this.scanSignatures.keys())
       if (!seen.has(relative)) this.scanSignatures.delete(relative);
-    if (complete)
-      for (const row of this.db
-        .prepare("SELECT path FROM notes")
-        .all() as Row[])
-        if (!seen.has(row.path))
+    if (complete) {
+      for (const row of oldNotes.values()) {
+        if (!row.missing && !seen.has(row.path)) {
+          this.unreadableDrafts.delete(row.path);
           this.db
             .prepare("UPDATE notes SET missing=1 WHERE path=?")
             .run(row.path);
+        }
+      }
+    }
     if (complete && this.rebuildRelations) {
       this.db
         .prepare(
@@ -915,7 +1008,11 @@ export class Vault {
         .run(LINK_INDEX_VERSION);
       this.rebuildRelations = false;
     }
-    return { notes: this.list(), warnings: this.warnings };
+    return {
+      notes: options.background ? [] : this.list(),
+      warnings: this.warnings,
+      changedDrafts,
+    };
   }
   list() {
     return (
@@ -1004,14 +1101,17 @@ export class Vault {
       this.draftFile(relative),
       JSON.stringify({ path: relative, content, baseHash, savedAt: now() }),
     );
+    if (relative.startsWith(this.managed + "/Drafts/")) this.draftRevision++;
   }
   clearDraft(relative: string, content?: string) {
     const file = this.draftFile(relative);
     if (
       fs.existsSync(file) &&
       (content === undefined || JSON.parse(readUtf8(file)).content === content)
-    )
+    ) {
       fs.unlinkSync(file);
+      if (relative.startsWith(this.managed + "/Drafts/")) this.draftRevision++;
+    }
   }
   backup(relative: string, content: string, reason: string) {
     const id = randomUUID();
@@ -1137,6 +1237,7 @@ export class Vault {
     }
     this.db.prepare("UPDATE notes SET missing=1 WHERE path=?").run(relative);
     this.scanSignatures.delete(relative);
+    this.invalidateLinkPaths();
     return { id, path: relative, hash: note.hash };
   }
   restoreDeletedNote({ id, path: relative, hash }: DeletedNote) {
@@ -1472,7 +1573,9 @@ export class Vault {
     if (!to.endsWith(".md") || fs.existsSync(target))
       throw new AppError("目标已存在或不是 Markdown 文件", 409);
     const all = this.list().filter((n) => !n.missing),
-      paths = this.scopePath ? this.linkPaths() : all.map((n) => n.path),
+      paths = this.scopePath
+        ? this.linkPaths({ fresh: true })
+        : all.map((n) => n.path),
       rewrite = createLinkRewriter(from, to, paths);
     const updates = all
       .map((n) => this.read(n.path))

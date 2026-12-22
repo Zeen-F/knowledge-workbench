@@ -6,6 +6,7 @@ import { AppError } from "./files.ts";
 export type ReviewTurnProgress = { turnId?: string; text: string };
 type LiveReview = {
   requestId: string;
+  isolated?: boolean;
   previous?: ReviewTurnProgress;
   onDispatch: () => void;
   onProgress: (progress: ReviewTurnProgress) => void;
@@ -292,11 +293,15 @@ export async function runCodexReview(
       if ((await inheritedTools(client, cwd)).length) throw connectionError();
     }
     const target = conversation.threadId;
+    if (live.isolated && (target || live.previous)) throw connectionError();
     const { thread, sandbox, approvalPolicy } = await client.request(
       target ? "thread/resume" : "thread/start",
       {
         cwd,
         developerInstructions: instructions,
+        ...(live.isolated
+          ? { ephemeral: true, environments: [], dynamicTools: [] }
+          : {}),
         sandbox: "read-only",
         approvalPolicy: "never",
         ...(target ? { threadId: target, excludeTurns: true } : {}),
@@ -312,6 +317,26 @@ export async function runCodexReview(
       approvalPolicy !== "never"
     )
       throw new AppError("Codex 未能核对当前会话的身份和权限。", 502);
+    if (live.isolated) {
+      const inventory = await client.request("mcpServerStatus/list", {
+        threadId,
+        detail: "toolsAndAuthOnly",
+        limit: 100,
+      });
+      if (
+        sandbox.networkAccess !== false ||
+        inventory?.nextCursor ||
+        !Array.isArray(inventory?.data) ||
+        inventory.data.some(
+          (entry: any) =>
+            entry?.runtimeStatus !== "disabled" ||
+            Object.keys(entry.tools || {}).length ||
+            entry.resources?.length ||
+            entry.resourceTemplates?.length,
+        )
+      )
+        throw new AppError("无法确认工具已隔离，未向模型发送材料。", 409);
+    }
     conversation.onThread(threadId);
     const marker = "知识工作台消息 " + live.requestId;
     if (live.previous) {
@@ -370,6 +395,17 @@ export async function runCodexReview(
         }
         if (method === "error") {
           if (params?.willRetry) {
+            if (live.isolated) {
+              interrupt?.();
+              reject(
+                new AppError(
+                  "本次核对已中止，请重新预览后再决定是否发送。",
+                  502,
+                ),
+              );
+              client.close();
+              return;
+            }
             live.onRetry?.(true);
             return;
           }

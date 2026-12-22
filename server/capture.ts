@@ -1,10 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
+import { answerBody, answerRef, answerTitle } from "./answer-packet.ts";
+import type { AnswerPacket } from "../shared/contracts.ts";
 import { randomUUID } from "node:crypto";
 import {
   sourceRefSchema,
-  transferSchema,
   type Capture,
+  type CollectionTask,
   type SourceRef,
 } from "../shared/contracts.ts";
 import {
@@ -23,8 +25,30 @@ import {
 import { formatMarkdown } from "./markdown.ts";
 import type { Vault } from "./vault.ts";
 
+import { SourceReviews } from "./source-review.ts";
+import {
+  evidenceMarkdown,
+  exportsPath,
+  readPacket,
+  fileProblem,
+} from "./source-packet.ts";
+
+// Legacy sources with no task remain in history, even when new tasks exist.
+const sourceTask =
+  "COALESCE(NULLIF(json_extract(s.ref, '$.taskId'), ''), 'history')";
+
+type TransferBinding = {
+  transfer_id: string;
+  owner: string;
+  path: string | null;
+  asset: string | null;
+  revision: number | null;
+};
 export class Captures {
-  constructor(public vault: Vault) {}
+  readonly reviews: SourceReviews;
+  constructor(public vault: Vault) {
+    this.reviews = new SourceReviews(vault);
+  }
   task(id: string) {
     if (id === "history")
       return { id, name: "未分类 / 历史收集", ended: false };
@@ -40,16 +64,45 @@ export class Captures {
       updatedAt: row.updated_at,
     };
   }
-  tasks() {
-    return (
-      this.vault.db
+  tasks(): CollectionTask[] {
+    if (process.env.KWB_LEGACY_TASK_COUNTS === "1") {
+      const rows = this.vault.db
         .prepare(
           "SELECT id FROM collection_tasks ORDER BY updated_at DESC,rowid DESC",
         )
-        .all() as any[]
-    ).map(({ id }) => ({
-      ...this.task(id),
-      count: this.list(false, id).length,
+        .all();
+      return rows.map(({ id }) => {
+        const task = this.task(String(id));
+        return {
+          ...task,
+          count: this.list().filter(
+            (item) => (item.ref.taskId || "history") === id,
+          ).length,
+        } as CollectionTask;
+      });
+    }
+    const rows = this.vault.db
+      .prepare(
+        `
+      WITH counts AS (
+        SELECT ${sourceTask} AS task_id, count(*) AS total
+        FROM sources s
+        WHERE NOT EXISTS (SELECT 1 FROM capture_trash WHERE source_id = s.id)
+        GROUP BY task_id
+      )
+      SELECT t.id, t.name, t.ended, t.created_at AS createdAt, t.updated_at AS updatedAt,
+             COALESCE(c.total, 0) AS count
+      FROM collection_tasks t LEFT JOIN counts c ON c.task_id = t.id
+      ORDER BY t.updated_at DESC, t.rowid DESC`,
+      )
+      .all();
+    return rows.map((row) => ({
+      id: String(row.id),
+      name: String(row.name),
+      ended: Boolean(row.ended),
+      createdAt: String(row.createdAt),
+      updatedAt: String(row.updatedAt),
+      count: Number(row.count),
     }));
   }
   createTask(name: string) {
@@ -393,6 +446,7 @@ export class Captures {
     text = "",
     image,
     ref: supplied,
+    answer,
     requestId,
     taskId = "history",
   }: {
@@ -400,6 +454,7 @@ export class Captures {
     text?: string;
     image?: string;
     ref?: Partial<SourceRef>;
+    answer?: AnswerPacket;
     requestId?: string;
     taskId?: string;
   }) {
@@ -454,7 +509,14 @@ export class Captures {
       this.vault.index(relative);
       return this.get(id);
     }
-    const body = `# ${title}\n\n${ref.assetPath ? `![[${ref.assetPath}]]\n\n` : ""}${ref.paperdesk ? `## 来源\n\n${ref.paperdesk.title} · PDF 第 ${ref.paperdesk.page} 页\n\n${ref.paperdesk.quote ? "> " + ref.paperdesk.quote.replaceAll("\n", "\n> ") + "\n\n" : ""}` : ""}## 我当时的想法\n\n${text}\n`;
+    const evidence = ref.paperdesk
+      ? evidenceMarkdown(ref.paperdesk, ref.assetPath)
+      : ref.assetPath
+        ? "![[" + ref.assetPath + "]]\n\n"
+        : "";
+    const body = answer
+      ? answerBody(answer) + answer.comment + "\n"
+      : `# ${title}\n\n${evidence}## 我当时的想法\n\n${text}\n`;
     atomicWrite(
       this.vault.absolute(relative),
       formatMarkdown(
@@ -518,24 +580,38 @@ export class Captures {
     }
     return { ids: unique, deleted };
   }
-  list(deleted = false, taskId?: string) {
+  list(deleted = false, taskId?: string): Capture[] {
     if (taskId) this.task(taskId);
-    return (
-      this.vault.db
-        .prepare(
-          `SELECT id FROM sources WHERE ${deleted ? "" : "NOT "}EXISTS (SELECT 1 FROM capture_trash WHERE source_id=sources.id) ORDER BY rowid DESC`,
-        )
-        .all() as any[]
-    )
-      .map((r) => this.get(r.id))
-      .filter((c) => !taskId || (c.ref.taskId || "history") === taskId);
+    const rows = this.vault.db
+      .prepare(
+        `
+      SELECT s.id, s.path, s.ref, s.text, r.state AS reviewState
+      FROM sources s
+      LEFT JOIN source_receipts r ON r.vault_id = ? AND r.source_id = s.id
+      WHERE ${deleted ? "" : "NOT "}EXISTS (SELECT 1 FROM capture_trash WHERE source_id = s.id)
+      ${taskId ? "AND " + sourceTask + " = ?" : ""}
+      ORDER BY s.rowid DESC`,
+      )
+      .all(this.reviews.key, ...(taskId ? [taskId] : []));
+    return rows.map((row) => ({
+      id: String(row.id),
+      path: String(row.path),
+      ref: JSON.parse(String(row.ref)),
+      text: String(row.text),
+      ...(row.reviewState != null
+        ? { reviewState: String(row.reviewState) }
+        : {}),
+    }));
   }
   snapshot(id: string) {
     const before = this.get(id),
       note = this.vault.index(before.path),
       current = this.get(id);
-    if ((note.metadata.kb_source as any)?.id !== id)
+    if ((note.metadata.kb_source as any)?.id !== id) {
+      if (before.ref.transferId || this.reviews.bySource(id))
+        this.reviews.inspect(id);
       throw new AppError("材料身份已变化，请重新选择", 409);
+    }
     return { ...current, version: note.hash };
   }
   image(ref: SourceRef) {
@@ -550,74 +626,170 @@ export class Captures {
       );
     return bytes;
   }
-  importPaperdesk() {
-    const row = this.vault.db
-      .prepare("SELECT value FROM settings WHERE key='paperdesk'")
-      .get() as any;
-    const subdir = row
-        ? JSON.parse(row.value).subdir || "Paperdesk"
-        : "Paperdesk",
-      base = `${subdir}/Exports`;
-    // The existing Paperdesk exchange remains in the parent vault; only its
-    // validated export packages are read here. Imported content stays in scope.
-    const root = safePath(this.vault.root, base);
-    if (!fs.existsSync(root)) return { imported: 0, pending: [] as string[] };
+  private signatures = new Map<string, string>();
+  private packetSignature(
+    id: string,
+    directory: string,
+    binding: TransferBinding,
+  ) {
+    // Only incremental scans may skip unchanged files. Explicit refresh,
+    // review and every AI handoff always read the bytes again.
+    try {
+      if (!binding.path) return undefined;
+      const base = directory + "/" + id + "/";
+      const files = ["manifest.json", ".request.json", "selection.png"].map(
+        (name) => safePath(this.vault.root, base + name),
+      );
+      files.push(this.vault.absolute(binding.path));
+      if (binding.asset) files.push(this.vault.absolute(binding.asset));
+      return (
+        binding.owner +
+        ":" +
+        binding.revision +
+        ":" +
+        files
+          .map((file) => {
+            const stat = fs.statSync(file, {
+              bigint: true,
+              throwIfNoEntry: false,
+            });
+            return stat
+              ? [
+                  file,
+                  stat.dev,
+                  stat.ino,
+                  stat.size,
+                  stat.mtimeNs,
+                  stat.ctimeNs,
+                  stat.mode,
+                ].join(":")
+              : "-";
+          })
+          .join("|")
+      );
+    } catch {
+      return undefined;
+    }
+  }
+  issueRevision = 0;
+  issues: { id: string; state: string; reason: string }[] = [];
+  importPaperdesk(background = false) {
     let imported = 0;
-    const pending: string[] = [];
-    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
-      if (
-        !entry.isDirectory() ||
-        entry.isSymbolicLink() ||
-        entry.name.startsWith(".")
-      )
-        continue;
-      try {
-        const manifestPath = safePath(
-          this.vault.root,
-          `${base}/${entry.name}/manifest.json`,
-        );
-        if (!fs.existsSync(manifestPath)) {
-          pending.push(entry.name);
-          continue;
-        }
-        const manifest = transferSchema.parse(
-          JSON.parse(readUtf8(manifestPath)),
-        );
-        if (manifest.id !== entry.name)
-          throw new Error("交换包标识与目录不一致");
+    const pending: string[] = [],
+      issues: { id: string; state: string; reason: string }[] = [];
+    const addIssue = (id: string, state: string, reason: string) => {
+      pending.push(id);
+      issues.push({ id, state, reason });
+    };
+    const transfers = new Set<string>();
+    let directory: string | undefined;
+    try {
+      directory = exportsPath(this.vault);
+      const root = safePath(this.vault.root, directory);
+      for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
         if (
-          this.vault.db
-            .prepare("SELECT id FROM sources WHERE transfer_id=?")
-            .get(manifest.id)
+          entry.isDirectory() &&
+          !entry.isSymbolicLink() &&
+          !entry.name.startsWith(".")
         )
+          transfers.add(entry.name);
+      }
+    } catch (error) {
+      const problem = fileProblem(error);
+      if (problem.state !== "missing")
+        addIssue("Exports", problem.state, problem.reason);
+    }
+    // Resolve all owner paths together. A durable receipt wins even if its
+    // source row disappeared. No source Markdown or review baseline is loaded.
+    const known = this.vault.db
+      .prepare(
+        `
+      WITH transfers AS (
+        SELECT transfer_id FROM sources WHERE transfer_id IS NOT NULL
+        UNION SELECT transfer_id FROM source_receipts WHERE vault_id=? AND source_id IS NOT NULL
+      )
+      SELECT t.transfer_id, COALESCE(r.source_id, linked.id) AS owner, s.path,
+             CASE WHEN json_valid(s.ref) THEN json_extract(s.ref, '$.assetPath') END AS asset, r.revision
+      FROM transfers t
+      LEFT JOIN source_receipts r ON r.vault_id=? AND r.transfer_id=t.transfer_id
+      LEFT JOIN sources linked ON linked.transfer_id=t.transfer_id
+      LEFT JOIN sources s ON s.id=COALESCE(r.source_id, linked.id)`,
+      )
+      .all(this.reviews.key, this.reviews.key) as TransferBinding[];
+    const bindings = new Map(known.map((row) => [row.transfer_id, row]));
+    for (const id of bindings.keys()) transfers.add(id);
+    for (const id of this.signatures.keys())
+      if (!bindings.has(id)) this.signatures.delete(id);
+    for (const id of transfers) {
+      const binding = bindings.get(id);
+      const signature =
+        binding && directory && this.packetSignature(id, directory, binding);
+      // Only fully observed packets receive a signature. Missing assets,
+      // partial manifests and uncertain reads stay eligible on every scan.
+      if (background && signature && this.signatures.get(id) === signature)
+        continue;
+      this.signatures.delete(id);
+      const read = readPacket(this.vault, id);
+      try {
+        const existing = this.reviews.owner(id);
+        const packet = read.packet;
+        if (existing) {
+          const info = this.reviews.inspect(existing, read);
+          if (!["valid", "reviewed", "legacy"].includes(info.status))
+            addIssue(id, info.status, info.reason);
+          else if (signature) this.signatures.set(id, signature);
           continue;
-        let image: string | undefined;
-        if (manifest.image) {
-          const file = safePath(
-              this.vault.root,
-              `${base}/${entry.name}/${manifest.image.file}`,
-            ),
-            bytes = fs.readFileSync(file);
-          if (digest(bytes) !== manifest.image.sha256)
-            throw new Error("附件尚未完整同步");
-          image = bytes.toString("base64");
         }
-        this.add({
-          title: manifest.source.title + ` · 第 ${manifest.source.page} 页`,
-          text: manifest.comment,
-          image,
+        if (read.answer && read.state === "valid") {
+          if (process.env.KWB_DISABLE_ANSWER_IMPORT === "1") {
+            addIssue(id, "unsupported", "独立 AI 解读接收已暂停，原包仍保留");
+            continue;
+          }
+          const answer = read.answer;
+          this.reviews.reserve(answer);
+          const capture = this.add({
+            title: answerTitle,
+            answer,
+            ref: answerRef(answer),
+          });
+          const info = this.reviews.inspect(capture.id, read);
+          if (info.status !== "valid") addIssue(id, info.status, info.reason);
+          imported++;
+          continue;
+        }
+        if (!packet || (read.state !== "valid" && read.state !== "legacy")) {
+          this.reviews.receiveFailure(id, read);
+          addIssue(id, read.state, read.reason);
+          continue;
+        }
+        this.reviews.reserve(packet);
+        const capture = this.add({
+          title: packet.source.title + " · 第 " + packet.source.page + " 页",
+          text: packet.comment,
+          image: read.image?.toString("base64"),
           ref: {
             kind: "paperdesk",
-            capturedAt: manifest.createdAt,
-            paperdesk: manifest.source,
-            transferId: manifest.id,
+            capturedAt: packet.createdAt,
+            paperdesk: packet.source,
+            transferId: id,
           },
         });
+        const info = this.reviews.inspect(capture.id, read);
+        if (info.status === "conflict") addIssue(id, info.status, info.reason);
         imported++;
-      } catch {
-        pending.push(entry.name);
+      } catch (error) {
+        addIssue(
+          id,
+          "unreadable",
+          error instanceof AppError
+            ? error.message
+            : "材料读取或接收失败，请检查原包和笔记",
+        );
       }
     }
-    return { imported, pending };
+    if (JSON.stringify(issues) !== JSON.stringify(this.issues))
+      this.issueRevision++;
+    this.issues = issues;
+    return { imported, pending, issues };
   }
 }

@@ -53,6 +53,7 @@ export const noteChatTurnInputSchema = z.object({
 export type NoteChatTurnInput = z.infer<typeof noteChatTurnInputSchema>;
 
 export type NoteChatSnapshotReference = {
+  hash?: string;
   path: string;
   title: string;
   chars: number;
@@ -67,6 +68,7 @@ export type NoteChatSnapshotImage = {
 };
 
 export type NoteChatSnapshot = {
+  sourceChecks?: Record<string, string>;
   included: boolean;
   notePath: string;
   noteTitle: string;
